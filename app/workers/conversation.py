@@ -14,8 +14,8 @@ from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import Settings
-from app.conversations.closing import is_finished_statement
 from app.conversations.outbound import enqueue_outbound_message
+from app.conversations.names import clean_stored_customer_name
 from app.db.models import (
     AdminContextNote,
     AgentRun,
@@ -34,7 +34,11 @@ from app.db.models import (
     PropertyRequirement,
     RuntimeControl,
 )
-from app.integrations.bedrock.provider import LlmPort, is_rental_transaction_intent
+from app.integrations.bedrock.provider import (
+    LlmPort,
+    ProposedFact,
+    is_rental_transaction_intent,
+)
 from app.skills.loader import load_skills, select_skill
 
 logger = logging.getLogger("whatsapp_assistant.conversation_worker")
@@ -184,31 +188,6 @@ def _buyer_targeted_followup(
     if "timing" in missing:
         return "When are you hoping to buy or move into your new home?"
     return response
-
-
-def _buyer_closing_response(requirement: PropertyRequirement) -> str:
-    details: list[str] = []
-    if requirement.property_type:
-        details.append(requirement.property_type)
-    low, high = requirement.bedrooms_min, requirement.bedrooms_max
-    if low is not None and high is not None:
-        details.append(f"{low} bedroom" if low == high else f"{low}–{high} bedrooms")
-    locations = [item.get("label") or item.get("name") for item in (requirement.locations or []) if isinstance(item, dict)]
-    if locations:
-        details.append("areas: " + ", ".join(str(item) for item in locations if item))
-    if requirement.budget_max is not None:
-        details.append(f"budget up to {requirement.currency or ''} {requirement.budget_max:,.0f}".strip())
-    if requirement.timing_text:
-        details.append("timing: " + requirement.timing_text)
-    preferences = requirement.preferences or {}
-    for key in ("amenities", "practical_priorities", "parking", "balcony"):
-        value = preferences.get(key)
-        if isinstance(value, list) and value:
-            details.append(f"{key.replace('_', ' ')}: " + ", ".join(map(str, value)))
-        elif isinstance(value, str) and value.strip():
-            details.append(f"{key.replace('_', ' ')}: {value}")
-    summary = "; ".join(details)
-    return (f"Thanks, I’ve noted your requirements: {summary}. " if summary else "Thanks, I’ve recorded the details you shared. ") + "Please message me if you have any questions or changes."
 
 
 def _explicit_currency(text: str) -> str | None:
@@ -1358,6 +1337,41 @@ class ConversationWorker:
                     event.status,
                 )
                 return
+            candidate_name = (decision.customer_name or "").strip()
+            source_message_id = decision.customer_name_source_message_id
+            source_quote = decision.customer_name_original_text
+            source_turn = next(
+                (
+                    turn
+                    for turn in transcript
+                    if turn.get("role") == "user"
+                    and turn.get("message_id") == source_message_id
+                ),
+                None,
+            )
+            source_text = source_turn.get("text", "") if source_turn else ""
+            evidence_valid = bool(
+                candidate_name
+                and source_quote
+                and source_quote in source_text
+                and candidate_name.casefold() in source_quote.casefold()
+            )
+            existing_name = locked_contact.display_name or ""
+            cleaned_existing_name = clean_stored_customer_name(existing_name)
+            existing_is_placeholder = (
+                " ".join(existing_name.casefold().split()) == "whatsapp contact"
+            )
+            if evidence_valid and (
+                not existing_name
+                or existing_is_placeholder
+                or cleaned_existing_name != existing_name
+            ):
+                locked_contact.display_name = candidate_name
+                logger.info(
+                    "conversation_customer_name_saved contact_id=%s source_message_id=%s",
+                    locked_contact.id,
+                    source_message_id,
+                )
             if decision.intent in {"buy", "rent", "sell", "portfolio", "general", "mixed"}:
                 locked_conversation.active_intent = decision.intent
             active_handover = session.scalar(
@@ -1415,6 +1429,7 @@ class ConversationWorker:
                 message,
                 decision,
                 now,
+                skill_key=skill_key,
                 transcript=transcript,
             )
             active_requirement = session.scalar(
@@ -1540,13 +1555,6 @@ class ConversationWorker:
                     if seller_result is not None:
                         response_text, close_requested = seller_result
                 if skill_key == "buyer" and decision.decision == "answer":
-                    if is_finished_statement(message.body_text or "") or (
-                        active_requirement is not None and not missing_core_fields
-                        and "?" not in (message.body_text or "")
-                    ):
-                        response_text = (_buyer_closing_response(active_requirement) if active_requirement
-                                         else "Thanks, I’ve recorded the details you shared. Please message me if you have any questions or changes.")
-                        close_requested = True
                     response_text = _buyer_targeted_followup(
                         response_text, message.body_text or "", missing_core_fields,
                         close=close_requested,
@@ -1667,6 +1675,7 @@ class ConversationWorker:
         decision: object,
         now: datetime,
         *,
+        skill_key: str,
         transcript: list[dict[str, str]] | None = None,
     ) -> bool:
         from app.integrations.bedrock.provider import AssistantDecision
@@ -1832,6 +1841,8 @@ class ConversationWorker:
             "timing_text": 512,
         }
         conflict = False
+        persisted_fact_count = 0
+        pending_facts: dict[tuple[str, uuid.UUID, str], ContextFact] = {}
         logger.info(
             "conversation_structured_facts_received conversation_id=%s message_id=%s count=%s",
             conversation.id,
@@ -2049,6 +2060,34 @@ class ConversationWorker:
                 "value": str(value) if isinstance(value, Decimal) else value,
                 "original_text": proposed.original_text,
             }
+            pending_key = (entity_type, entity_id, field_key)
+            pending = pending_facts.get(pending_key)
+            if pending is not None:
+                if pending.source_message_id and pending.source_message_id != source_message_id:
+                    prior_source = session.get(Message, pending.source_message_id)
+                    incoming_source = session.get(Message, source_message_id)
+                    if (prior_source is not None and incoming_source is not None
+                            and incoming_source.created_at < prior_source.created_at):
+                        continue
+                pending_value = (
+                    pending.value_json.get("value")
+                    if isinstance(pending.value_json, dict)
+                    else pending.value_json
+                )
+                values_match = (
+                    str(pending_value) == str(value)
+                    if isinstance(value, Decimal)
+                    else pending_value == value
+                )
+                if values_match:
+                    pending.source_message_id = source_message_id
+                    pending.value_json = fact_value
+                    persisted_fact_count += 1
+                    continue
+                # A later fact in this transaction replaces the queued value.
+                # Retire it before queuing the replacement to satisfy the
+                # partial unique index for active entity fields.
+                pending.superseded_at = now
             if current is not None:
                 if current.source_message_id and current.source_message_id != source_message_id:
                     prior_source = session.get(Message, current.source_message_id)
@@ -2090,19 +2129,19 @@ class ConversationWorker:
                 current.superseded_at = now
             if hasattr(projection, field_key):
                 setattr(projection, field_key, value)
-            session.add(
-                ContextFact(
-                    contact_id=contact.id,
-                    entity_type=entity_type,
-                    entity_id=entity_id,
-                    field_key=field_key,
-                    value_json=fact_value,
-                    confidence=Decimal(str(proposed.confidence)),
-                    source_type="agent_extraction",
-                    source_message_id=source_message_id,
-                    valid_from=now,
-                )
+            pending = ContextFact(
+                contact_id=contact.id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                field_key=field_key,
+                value_json=fact_value,
+                confidence=Decimal(str(proposed.confidence)),
+                source_type="agent_extraction",
+                source_message_id=source_message_id,
+                valid_from=now,
             )
+            session.add(pending)
+            pending_facts[pending_key] = pending
             if field_key in {"bedrooms_min", "bedrooms_max"}:
                 logger.info(
                     "conversation_bedroom_fact_store_result outcome=queued "

@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 
 from app.analytics.sentiment import classify_sentiment
 from app.conversations.closing import is_closing_acknowledgement
-from app.conversations.names import explicit_customer_name
 from app.db.models import (
     Contact,
     Conversation,
@@ -307,10 +306,6 @@ def accept_openwa_event(session: Session, envelope: OpenWaEnvelope) -> bool:
         return True
 
     contact = _upsert_contact(session, normalized.provider_account_id, normalized.sender_phone_e164, normalized.sender_chat_id)
-    if not contact.display_name and normalized.body_text:
-        name = explicit_customer_name(normalized.body_text)
-        if name:
-            contact.display_name = name
     active_conversation = session.scalar(select(Conversation).where(
         Conversation.contact_id == contact.id, Conversation.state != "closed"
     ).order_by(Conversation.updated_at.desc()).limit(1).with_for_update())

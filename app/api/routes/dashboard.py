@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 import hmac
 import json
+import re
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from app.api.dependencies import DbSession
 from app.auth.identity import AdminPrincipal, ensure_admin_user
 from app.analytics.chat_summary import BedrockChatSummarizer
 from app.config.settings import Settings, get_settings
+from app.conversations.names import clean_stored_customer_name
 from app.db.models import (
     AuditEvent,
     AdminUser,
@@ -42,6 +44,23 @@ def dashboard_admin(
 ReadAdmin = Annotated[AdminPrincipal, Depends(dashboard_admin)]
 WriteAdmin = Annotated[AdminPrincipal, Depends(dashboard_admin)]
 ACTIVE_HANDOVERS = ("open", "assigned", "admin_owned")
+
+
+def _contact_phone(contact: Contact) -> str | None:
+    if contact.phone_e164:
+        return contact.phone_e164
+    match = re.fullmatch(r"(\+?\d{5,15})@(?:c\.us|s\.whatsapp\.net)", contact.provider_chat_id or "")
+    if match:
+        number = match.group(1)
+        return number if number.startswith("+") else f"+{number}"
+    return None
+
+
+def _contact_display_name(contact: Contact) -> str:
+    name = clean_stored_customer_name((contact.display_name or "").strip())
+    if " ".join(name.casefold().split()) == "whatsapp contact":
+        name = ""
+    return name or _contact_phone(contact) or "WhatsApp contact"
 
 
 def _location_labels(value: Any) -> list[str]:
@@ -108,8 +127,8 @@ def _customer(session: Session, contact: Contact, *, include_history: bool = Fal
     confidence = None
     location_data = (requirement.locations or []) if requirement else []
     locations = _location_labels(location_data)
-    phone = contact.phone_e164
-    name = contact.display_name or phone
+    phone = _contact_phone(contact)
+    name = _contact_display_name(contact)
     purpose_text = (requirement.purpose or "").casefold() if requirement else ""
     investment_purpose = any(
         term in purpose_text for term in ("invest", "rental yield", "capital growth", "yield")
@@ -403,8 +422,8 @@ def review_tasks(session: DbSession, principal: ReadAdmin,
         assignee = session.get(AdminUser, handover.assigned_admin_id) if handover.assigned_admin_id else None
         last_message = session.scalar(select(Message).where(Message.conversation_id == conversation.id, Message.direction == "inbound").order_by(Message.created_at.desc()).limit(1))
         requirements = list(session.scalars(select(PropertyRequirement).where(PropertyRequirement.contact_id == contact.id, PropertyRequirement.status == "active")))
-        results.append({"id": str(conversation.id), "clientId": str(contact.id), "name": contact.display_name or contact.phone_e164 or "WhatsApp contact",
-                        "phone": contact.phone_e164 or "Not shared", "status": handover.status.upper(), "reason": handover.reason_summary or handover.reason_code,
+        results.append({"id": str(conversation.id), "clientId": str(contact.id), "name": _contact_display_name(contact),
+                        "phone": _contact_phone(contact) or "Not shared", "status": handover.status.upper(), "reason": handover.reason_summary or handover.reason_code,
                         "assignedTo": assignee.display_name if assignee else None, "createdAt": handover.opened_at.isoformat(),
                         "latestCustomerMessage": last_message.body_text if last_message else None,
                         "requirements": [{"transaction_type": r.transaction_type, "property_type": r.property_type,

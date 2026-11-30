@@ -38,11 +38,18 @@ def _normalize_decision_aliases(output: str) -> str:
         "sentiment",
         "sentiment_confidence",
         "proposed_facts",
+        "customer_name",
+        "customer_name_source_message_id",
+        "customer_name_original_text",
     }
     payload = {key: value for key, value in payload.items() if key in allowed_fields}
     payload.setdefault("decision", "answer")
     payload.setdefault("intent", "unknown")
     payload.setdefault("confidence", 0.5)
+    for field in ("customer_name", "customer_name_source_message_id", "customer_name_original_text"):
+        value = payload.get(field)
+        if isinstance(value, str):
+            payload[field] = value.strip() or None
     aliases = {
         "decision": {"respond": "answer", "reply": "answer"},
         "intent": {"greeting": "general", "greetings": "general"},
@@ -316,6 +323,9 @@ class AssistantDecision(BaseModel):
     sentiment: Literal["positive", "neutral", "negative", "frustrated"] = "neutral"
     sentiment_confidence: float = Field(default=0.5, ge=0, le=1)
     proposed_facts: list[ProposedFact] = Field(default_factory=list, max_length=20)
+    customer_name: str | None = Field(default=None, max_length=256)
+    customer_name_source_message_id: str | None = Field(default=None, max_length=36)
+    customer_name_original_text: str | None = Field(default=None, max_length=1000)
 
 
 class LlmPort(Protocol):
@@ -559,14 +569,23 @@ class BedrockLlm:
                 "Before asking an intake question, check the transcript for what you already asked. "
                 "If the customer asks a new question or says they are unsure instead of answering, "
                 "answer that question first and do not repeat the unanswered intake question. "
-                "For questions about available investment options or areas, never invent or list "
-                "neighborhoods as recommendations. If verified live inventory is not in context, "
-                "say you cannot confirm current availability, then ask a different property-focused "
-                "question such as property type.",
+                "For investment questions, do not make personalized investment recommendations or "
+                "claim live inventory, availability, pricing, suitability, or returns. When the selected "
+                "skill allows it, you may give familiar neighborhood names as general examples in "
+                "response to a request for area ideas; label them as examples to explore, not recommendations. "
+                "Then ask which areas or property types the customer would like to consider. Do not use "
+                "lack of live inventory as a reason to refuse general area examples.",
+                "Extract customer_name only when the customer explicitly identifies their own name, "
+                "including natural forms such as 'my name is X', 'this is X', 'I'm X', or 'it's X'. "
+                "Do not extract a name from an assistant message, a third party, or an inferred identity. "
+                "When no explicit self-introduction appears, set customer_name, "
+                "customer_name_source_message_id, and customer_name_original_text to null. When found, "
+                "include the exact user message_id and an exact quote that contains the name.",
                 "The decision value must be exactly answer or handover. The intent value "
                 "must be exactly buy, rent, sell, portfolio, general, unknown, or mixed. "
                 "Use general for greetings.",
-                "Return JSON including decision, response_text, handover_reason, and a boolean "
+                "Return JSON including decision, response_text, handover_reason, customer_name, "
+                "customer_name_source_message_id, customer_name_original_text, and a boolean "
                 "close_conversation field, "
             "intent, confidence, sentiment, sentiment_confidence, proposed_facts. Classify the latest customer message only, not the assistant tone. "
                 "Only propose facts with entity_type "

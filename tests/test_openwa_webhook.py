@@ -22,7 +22,6 @@ from app.db.models import (
 )
 from app.integrations.openwa.contact_sync import phone_from_contacts
 from app.integrations.openwa.webhook_service import _upsert_contact
-from app.conversations.names import explicit_customer_name
 
 
 @pytest.fixture
@@ -108,19 +107,7 @@ def test_later_phone_keeps_existing_private_contact(db_session_factory: sessionm
         assert session.scalar(select(func.count()).select_from(Contact)) == 1
 
 
-@pytest.mark.parametrize("text,expected", [
-    ("I'm Nirav, need to invest in properties.", "Nirav"),
-    ("My name is Aisha Khan and I want to buy", "Aisha Khan"),
-    ("I'm looking to invest", None),
-    ("I'm in Dubai", None),
-    ("I'm interested in buying", None),
-    ("I'm a buyer", None),
-])
-def test_explicit_customer_name_only(text: str, expected: str | None) -> None:
-    assert explicit_customer_name(text) == expected
-
-
-def test_self_introduction_is_saved_and_does_not_overwrite_existing_name(
+def test_webhook_defers_name_storage_to_llm_decision(
     client: TestClient, db_session_factory: sessionmaker[Session]
 ) -> None:
     first = sample_message("I'm Nirav, need to invest in properties.")
@@ -132,7 +119,7 @@ def test_self_introduction_is_saved_and_does_not_overwrite_existing_name(
     assert client.post("/webhooks/open-wa", headers=headers, json=second).status_code == 202
     with db_session_factory() as session:
         contact = session.scalar(select(Contact))
-        assert contact is not None and contact.display_name == "Nirav"
+        assert contact is not None and contact.display_name is None
 
 
 def test_authenticated_message_is_committed_before_ack(

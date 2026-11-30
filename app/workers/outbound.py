@@ -339,7 +339,12 @@ class OutboundWorker:
                     chat_id, interactive_payload
                 )
             elif isinstance(self.openwa_client, OpenWaClient):
-                provider_message_id = await self.openwa_client.send_text(chat_id, message_body)
+                provider_message_id = await self.openwa_client.send_text_in_session(
+                    session_id,
+                    chat_id,
+                    message_body,
+                    idempotency_key=message_id,
+                )
             else:
                 provider_message_id = await self.openwa_client.send_text(chat_id, message_body)
         except OpenWaError as exc:
@@ -356,7 +361,12 @@ class OutboundWorker:
                 )
                 try:
                     if isinstance(self.openwa_client, OpenWaClient):
-                        provider_message_id = await self.openwa_client.send_text(chat_id, message_body)
+                        provider_message_id = await self.openwa_client.send_text_in_session(
+                            session_id,
+                            chat_id,
+                            message_body,
+                            idempotency_key=message_id,
+                        )
                     else:
                         provider_message_id = await self.openwa_client.send_text(
                             chat_id, message_body

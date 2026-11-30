@@ -3,13 +3,13 @@
 import logging
 import re
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import Settings
 from app.db.models import Contact
+from app.integrations.openwa.client import OpenWaClient, OpenWaError
 
 logger = logging.getLogger("whatsapp_assistant.openwa_contact_sync")
 _PHONE = re.compile(r"^\+?([0-9]{5,15})(?:@(?:c\.us|s\.whatsapp\.net))?$")
@@ -41,20 +41,16 @@ async def sync_contact_phone(
         ))
         if contact is None or contact.phone_e164:
             return False
-    api_key = settings.openwa_api_key.get_secret_value()
-    if not api_key:
-        return False
+    client = OpenWaClient(settings)
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            response = await client.get(
-                f"{settings.openwa_base_url.rstrip('/')}/api/contacts/getAll",
-                headers={"X-API-Key": api_key},
-            )
-            response.raise_for_status()
-            result = response.json()
-        phone = phone_from_contacts(result.get("data") if isinstance(result, dict) else None, chat_id)
-        if phone is None:
-            return False
+        phone = await client.resolve_contact_phone(account_id, chat_id)
+    except OpenWaError:
+        logger.warning("openwa_contact_phone_sync_failed account_id=%s", account_id)
+        return False
+    finally:
+        await client.close()
+
+    try:
         with factory.begin() as session:
             contact = session.scalar(select(Contact).where(
                 Contact.provider_account_id == account_id, Contact.provider_chat_id == chat_id
@@ -69,6 +65,6 @@ async def sync_contact_phone(
                 return False
             contact.phone_e164 = phone
         return True
-    except (httpx.HTTPError, ValueError, IntegrityError):
+    except IntegrityError:
         logger.warning("openwa_contact_phone_sync_failed account_id=%s", account_id)
         return False
