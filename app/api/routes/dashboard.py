@@ -305,40 +305,49 @@ def summarize_customer_chat(
     contact = session.get(Contact, contact_id)
     if contact is None or contact.retention_state != "active":
         raise HTTPException(status_code=404, detail="Customer not found")
-    conversation = session.scalar(
-        select(Conversation).where(Conversation.contact_id == contact_id)
-        .order_by(Conversation.updated_at.desc(), Conversation.id.desc()).limit(1)
-    )
-    if conversation is None:
+    conversation_ids = list(session.scalars(
+        select(Conversation.id)
+        .where(Conversation.contact_id == contact_id)
+        .order_by(Conversation.updated_at, Conversation.id)
+    ))
+    if not conversation_ids:
         raise HTTPException(status_code=404, detail="No conversation found for this customer")
     messages = list(session.scalars(
         select(Message).where(
-            Message.conversation_id == conversation.id,
+            Message.conversation_id.in_(conversation_ids),
             Message.body_text.is_not(None),
             ((Message.direction == "inbound") & (Message.sender_type == "customer"))
             | ((Message.direction == "outbound")
                & Message.sender_type.in_(("automated_agent", "admin"))
                & Message.delivery_status.in_(("accepted", "server", "device", "read", "played"))),
-        ).order_by(Message.created_at.desc(), Message.id.desc()).limit(81)
+        ).order_by(Message.created_at, Message.id)
     ))
-    truncated = len(messages) > 80
-    messages = list(reversed(messages[:80]))
     transcript = []
+    covered_conversation_ids = set()
     for message in messages:
         body = (message.body_text or "").strip()
         if not body:
             continue
-        if len(body) > 1000:
-            truncated = True
-        transcript.append({"speaker": "customer" if message.direction == "inbound" else "agent", "text": body[:1000]})
+        transcript.append({
+            "speaker": "customer" if message.direction == "inbound" else "agent",
+            "text": body,
+        })
+        covered_conversation_ids.add(message.conversation_id)
     if not transcript:
         raise HTTPException(status_code=422, detail="No customer-visible text messages to summarize")
-    _audit_read(session, principal, "dashboard.chat_summary_requested", "conversation", str(conversation.id))
+    _audit_read(
+        session, principal, "dashboard.chat_summary_requested", "contact", str(contact_id)
+    )
     try:
         summary = BedrockChatSummarizer(settings).summarize(transcript)
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Chat summary is temporarily unavailable") from exc
-    return {"summary": summary, "messageCount": len(transcript), "truncated": truncated}
+    return {
+        "summary": summary,
+        "messageCount": len(transcript),
+        "conversationCount": len(covered_conversation_ids),
+        "truncated": False,
+    }
 
 
 @router.get("/summary")
