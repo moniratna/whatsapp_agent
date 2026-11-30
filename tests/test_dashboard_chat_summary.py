@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI
@@ -13,7 +14,7 @@ from app.db.base import Base
 from app.db.models import AdminUser, Contact, Conversation, Message
 
 
-def test_summary_is_authorized_and_uses_only_latest_visible_messages(monkeypatch) -> None:
+def test_summary_is_authorized_and_uses_full_visible_history(monkeypatch) -> None:
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
@@ -27,9 +28,19 @@ def test_summary_is_authorized_and_uses_only_latest_visible_messages(monkeypatch
         latest = Conversation(contact_id=contact.id, channel="whatsapp", provider_account_id="test", updated_at=now)
         session.add_all([old, latest])
         session.flush()
-        session.add_all([
-            Message(conversation_id=old.id, provider_account_id="test", direction="inbound", sender_type="customer", body_text="Old chat"),
-            Message(conversation_id=latest.id, provider_account_id="test", direction="inbound", sender_type="customer", body_text="I need two bedrooms"),
+        old_messages = [
+            Message(
+                conversation_id=old.id,
+                provider_account_id="test",
+                direction="inbound",
+                sender_type="customer",
+                body_text=("Old chat " + str(index) + " " + ("x" * 1100 if index == 0 else "")),
+                created_at=now - timedelta(hours=2) + timedelta(seconds=index),
+            )
+            for index in range(81)
+        ]
+        session.add_all(old_messages + [
+            Message(conversation_id=latest.id, provider_account_id="test", direction="inbound", sender_type="customer", body_text="I need two bedrooms", created_at=now),
             Message(conversation_id=latest.id, provider_account_id="test", direction="outbound", sender_type="admin", sender_admin_id=admin.id, body_text="Unsent draft", delivery_status="pending"),
         ])
         contact_id = str(contact.id)
@@ -54,6 +65,39 @@ def test_summary_is_authorized_and_uses_only_latest_visible_messages(monkeypatch
         assert client.post(path).status_code == 401
         response = client.post(path, headers={"X-Dashboard-Key": "test-key"})
         assert response.status_code == 200
-        assert response.json() == {"summary": "Customer wants two bedrooms.", "messageCount": 1, "truncated": False}
-    assert seen == [{"speaker": "customer", "text": "I need two bedrooms"}]
+        assert response.json() == {
+            "summary": "Customer wants two bedrooms.",
+            "messageCount": 82,
+            "conversationCount": 2,
+            "truncated": False,
+        }
+    assert len(seen) == 82
+    assert seen[0]["text"].startswith("Old chat 0 ")
+    assert len(seen[0]["text"]) > 1000
+    assert seen[-1] == {"speaker": "customer", "text": "I need two bedrooms"}
     engine.dispose()
+
+
+def test_bedrock_summary_chunks_full_transcript_without_dropping_messages() -> None:
+    from app.analytics.chat_summary import BedrockChatSummarizer
+
+    class FakeBedrock:
+        def __init__(self):
+            self.calls = []
+
+        def converse(self, **kwargs):
+            self.calls.append(kwargs)
+            return {"output": {"message": {"content": [{"text": f"summary {len(self.calls)}"}]}}}
+
+    summarizer = BedrockChatSummarizer.__new__(BedrockChatSummarizer)
+    summarizer.client = FakeBedrock()
+    summarizer.model_id = "test-model"
+    messages = [{"speaker": "customer", "text": f"Message {index}"} for index in range(81)]
+
+    assert summarizer.summarize(messages) == "summary 4"
+    first_pass = [
+        item["text"]
+        for call in summarizer.client.calls[:3]
+        for item in json.loads(call["messages"][0]["content"][0]["text"])
+    ]
+    assert first_pass == [f"Message {index}" for index in range(81)]
