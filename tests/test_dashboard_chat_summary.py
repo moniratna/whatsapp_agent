@@ -95,6 +95,8 @@ def test_bedrock_summary_chunks_full_transcript_without_dropping_messages() -> N
     messages = [{"speaker": "customer", "text": f"Message {index}"} for index in range(81)]
 
     assert summarizer.summarize(messages) == "summary 4"
+    assert summarizer.client.calls[-1]["inferenceConfig"]["maxTokens"] == 900
+    assert "250 words" in summarizer.client.calls[-1]["system"][0]["text"]
     first_pass = [
         item["text"]
         for call in summarizer.client.calls[:3]
