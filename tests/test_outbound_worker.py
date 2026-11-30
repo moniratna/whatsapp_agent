@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 from collections.abc import Generator
 
 import pytest
@@ -32,6 +33,30 @@ class FakeOpenWa:
         if self.error:
             raise self.error
         return "provider-message-id"
+
+
+@pytest.mark.parametrize("new_inbound,expected_state", [(False, "closed"), (True, "active_agent")])
+def test_accepted_closing_reply_does_not_close_over_new_inbound(
+    session_factory: sessionmaker[Session], new_inbound: bool, expected_state: str
+) -> None:
+    message_id, conversation_id = create_queued_message(session_factory, sender_type="automated_agent")
+    with session_factory.begin() as session:
+        message = session.get(Message, message_id)
+        event = session.scalar(select(IntegrationEvent).where(IntegrationEvent.aggregate_id == conversation_id))
+        assert message is not None and event is not None
+        trigger = session.scalar(select(Message).where(Message.conversation_id == conversation_id, Message.direction == "inbound"))
+        assert trigger is not None
+        trigger.created_at = datetime.now(UTC) - timedelta(minutes=2)
+        message.created_at = datetime.now(UTC) - timedelta(minutes=1)
+        event.payload_json = {**event.payload_json, "close_conversation_on_accept": True}
+        session.add(MessageSendAttempt(message_id=message_id, attempt_number=1, status="started"))
+        if new_inbound:
+            session.add(Message(conversation_id=conversation_id, provider_account_id="support", direction="inbound", sender_type="customer", message_type="text", body_text="Another question", created_at=datetime.now(UTC)))
+        event_id = event.id
+    OutboundWorker(session_factory, FakeOpenWa())._record_send_success(event_id, message_id, 1, "provider-id")
+    with session_factory() as session:
+        conversation = session.get(Conversation, conversation_id)
+        assert conversation is not None and conversation.state == expected_state
 
 
 @pytest.fixture

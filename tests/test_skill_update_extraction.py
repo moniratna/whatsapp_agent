@@ -18,6 +18,7 @@ from app.skill_updates.schemas import LearningReviewOutput
 from app.skill_updates.selection import SelectedConversation
 from app.skill_updates.snapshots import ConversationSnapshotBuilder
 from app.skill_updates.storage import CandidateStorage
+from app.skills.loader import load_skill
 
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
 SKILLS = Path(__file__).parents[1] / "skills"
@@ -96,7 +97,7 @@ def prepare(
             status="running",
             selection_json={},
             application_release="extract-test",
-            reviewer_release="1",
+            reviewer_release=load_skill(SKILLS / "skill_reviewer" / "SKILL.md").header.release,
         )
         session.add(run)
         session.flush()

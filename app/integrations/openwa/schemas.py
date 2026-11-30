@@ -57,7 +57,7 @@ class OpenWaEnvelope(BaseModel):
 class NormalizedInboundMessage(BaseModel):
     provider_account_id: str
     provider_message_id: str
-    sender_phone_e164: str
+    sender_phone_e164: str | None
     body_text: str | None
     message_type: str
     provider_timestamp_ms: int | None

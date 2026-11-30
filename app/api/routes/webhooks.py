@@ -3,12 +3,12 @@ import hmac
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, status
 from pydantic import ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import Settings, get_settings
-from app.integrations.openwa.client import OpenWaClient, OpenWaError
+from app.integrations.openwa.contact_sync import sync_contact_phone
 from app.integrations.openwa.schemas import OpenWaEnvelope
 from app.integrations.openwa.webhook_service import accept_openwa_event
 
@@ -19,11 +19,11 @@ router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 @router.post("/open-wa", status_code=status.HTTP_202_ACCEPTED)
 async def receive_openwa_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     settings: Annotated[Settings, Depends(get_settings)],
     webhook_secret: Annotated[str | None, Header(alias="X-Webhook-Secret")] = None,
     openwa_signature: Annotated[str | None, Header(alias="X-OpenWA-Signature")] = None,
 ) -> dict[str, str | bool]:
-    print(request.body)
     expected_secret = settings.openwa_webhook_secret.get_secret_value()
     if not settings.openwa_enabled or not expected_secret:
         raise HTTPException(status_code=503, detail="open-wa webhook is not configured")
@@ -59,32 +59,6 @@ async def receive_openwa_webhook(
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="invalid open-wa event envelope") from exc
 
-    if envelope.event == "message.received":
-        raw_message = envelope.payload.get("message")
-        if isinstance(raw_message, dict):
-            sender = raw_message.get("from")
-            sender_phone = raw_message.get("senderPhone")
-            if isinstance(sender, str) and sender.endswith("@lid") and not sender_phone:
-                client = OpenWaClient(settings)
-                try:
-                    logger.info("openwa_lid_resolution_started session_id=%s", envelope.session_id)
-                    sender_phone = await client.resolve_contact_phone(envelope.session_id, sender)
-                except OpenWaError as exc:
-                    logger.error(
-                        "openwa_lid_resolution_failed session_id=%s code=%s retryable=%s",
-                        envelope.session_id,
-                        exc.code,
-                        exc.retryable,
-                    )
-                    raise HTTPException(
-                        status_code=503,
-                        detail="OpenWA could not resolve the sender privacy ID",
-                    ) from exc
-                finally:
-                    await client.close()
-                raw_message["senderPhone"] = sender_phone
-                logger.info("openwa_lid_resolution_succeeded session_id=%s", envelope.session_id)
-
     factory: sessionmaker[Session] = request.app.state.session_factory
     with factory() as session:
         try:
@@ -107,4 +81,9 @@ async def receive_openwa_webhook(
         envelope.session_id,
         not inserted,
     )
+    if inserted and envelope.event == "message.received":
+        raw_message = envelope.payload.get("message")
+        sender = raw_message.get("from") if isinstance(raw_message, dict) else None
+        if isinstance(sender, str) and sender.endswith("@lid"):
+            background_tasks.add_task(sync_contact_phone, factory, settings, envelope.session_id, sender)
     return {"accepted": True, "duplicate": not inserted}

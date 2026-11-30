@@ -114,8 +114,17 @@ def select_skill(text: str, skills: dict[str, Skill]) -> Skill:
         skill
         for skill in skills.values()
         if skill.header.intent != "skill_reviewer"
-        and any(trigger.casefold() in normalized for trigger in skill.header.triggers)
+        and any(
+            re.search(r"(?<!\w)" + re.escape(trigger.casefold()) + r"(?!\w)", normalized)
+            for trigger in skill.header.triggers
+        )
     ]
+    if any(skill.header.key == "unknown" for skill in matched):
+        return skills["unknown"]
+    # A greeting or generic interest must not mask a clear buyer or seller intent.
+    specific = [skill for skill in matched if skill.header.key != "general"]
+    if len(specific) == 1:
+        return specific[0]
     if len(matched) > 1:
         return skills["unknown"]
     return matched[0] if matched else skills["unknown"]

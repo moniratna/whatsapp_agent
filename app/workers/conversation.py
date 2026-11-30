@@ -14,6 +14,7 @@ from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import Settings
+from app.conversations.closing import is_finished_statement
 from app.conversations.outbound import enqueue_outbound_message
 from app.db.models import (
     AdminContextNote,
@@ -62,6 +63,22 @@ def _handover_reason_fields(reason: str | None) -> tuple[str, str | None]:
 
 
 def _requirement_missing_core_fields(requirement: PropertyRequirement) -> list[str]:
+    if requirement.transaction_type == "sell":
+        missing = []
+        if not requirement.locations:
+            missing.append("location")
+        if not requirement.property_type:
+            missing.append("property type")
+        if requirement.budget_min is None and requirement.budget_max is None:
+            missing.append("asking price")
+        if not requirement.timing_text:
+            missing.append("timing")
+        preferences = requirement.preferences or {}
+        if not any(preferences.get(key) for key in (
+            "ownership_status", "ownership", "owner", "is_owner", "authorized_representative"
+        )):
+            missing.append("ownership or authorization")
+        return missing
     missing: list[str] = []
     if not requirement.purpose:
         missing.append("purpose")
@@ -97,6 +114,454 @@ def _requirement_missing_core_fields(requirement: PropertyRequirement) -> list[s
     if not practical_preferences and not requirement.notes:
         missing.append("amenities or practical preferences")
     return missing
+
+
+def _seller_closing_response(
+    inbound: str, previous_question: str, missing: list[str]
+) -> tuple[str, bool] | None:
+    """Handle a seller's next-step question or answer to an amenities question."""
+    text = inbound.strip().casefold()
+    if re.search(
+        r"\b(?:stop|unsubscribe|cancel|quit|human|agent|person|call me|no more|"
+        r"nothing else|that is all|that's all|i(?:'m| am) done)\b", text
+    ):
+        return None
+    next_steps = bool(re.fullmatch(
+        r"(?:what(?:'s| is| will be| are)? (?:the )?(?:next step|next steps|next)|what happens next)\s*[?.!]*",
+        text,
+    ))
+    amenities_answer = (
+        "?" not in inbound
+        and "?" in previous_question
+        and bool(re.search(r"\b(?:amenities|amenity|features|practical preferences)\b", previous_question, re.I))
+    )
+    if not next_steps and not amenities_answer:
+        return None
+    questions = {
+        "location": "Where is the property located?",
+        "property type": "What type of property are you selling?",
+        "asking price": "What asking price are you hoping for?",
+        "timing": "When are you hoping to sell?",
+        "ownership or authorization": "Are you the owner or an authorized representative?",
+    }
+    if missing:
+        intro = (
+            "I’ve recorded what you’ve shared. I haven’t scheduled a viewing or follow-up. "
+            if next_steps else "Thanks for sharing those details. "
+        )
+        return intro + questions[missing[0]], False
+    if next_steps:
+        return (
+            "I’ve recorded the sale details. I haven’t scheduled a viewing or follow-up. "
+            "If you’d like to discuss next steps with a team member, please let me know.",
+            True,
+        )
+    return (
+        "Thank you, I’ve recorded the sale details you shared. "
+        "If you’d like to discuss next steps with a team member, please let me know.",
+        True,
+    )
+
+
+def _buyer_targeted_followup(
+    response: str | None, inbound: str, missing: list[str], *, close: bool
+) -> str | None:
+    """Replace a generic buyer follow-up only when core details are still missing."""
+    if not response or close:
+        return response
+    text = response.casefold().strip()
+    generic = re.search(r"\bwhat else (?:would you like (?:me )?to know|can you (?:tell|share)|should i know)\b", text)
+    if not generic or text.count("?") > 1:
+        return response
+    customer = inbound.casefold().strip()
+    vague_question = re.fullmatch(r"what else (?:is possible|can (?:i|you) (?:share|tell you))\s*[?.!]*", customer)
+    if "?" in inbound and not vague_question:
+        return response
+    if re.search(r"\b(?:stop|unsubscribe|quit|cancel|no more|that's all|that is all|nothing else|speak to|talk to)\b", customer):
+        return response
+    if "budget" in missing:
+        return "Thanks for sharing those details. What is your approximate budget for the purchase?"
+    if "timing" in missing:
+        return "When are you hoping to buy or move into your new home?"
+    return response
+
+
+def _buyer_closing_response(requirement: PropertyRequirement) -> str:
+    details: list[str] = []
+    if requirement.property_type:
+        details.append(requirement.property_type)
+    low, high = requirement.bedrooms_min, requirement.bedrooms_max
+    if low is not None and high is not None:
+        details.append(f"{low} bedroom" if low == high else f"{low}–{high} bedrooms")
+    locations = [item.get("label") or item.get("name") for item in (requirement.locations or []) if isinstance(item, dict)]
+    if locations:
+        details.append("areas: " + ", ".join(str(item) for item in locations if item))
+    if requirement.budget_max is not None:
+        details.append(f"budget up to {requirement.currency or ''} {requirement.budget_max:,.0f}".strip())
+    if requirement.timing_text:
+        details.append("timing: " + requirement.timing_text)
+    preferences = requirement.preferences or {}
+    for key in ("amenities", "practical_priorities", "parking", "balcony"):
+        value = preferences.get(key)
+        if isinstance(value, list) and value:
+            details.append(f"{key.replace('_', ' ')}: " + ", ".join(map(str, value)))
+        elif isinstance(value, str) and value.strip():
+            details.append(f"{key.replace('_', ' ')}: {value}")
+    summary = "; ".join(details)
+    return (f"Thanks, I’ve noted your requirements: {summary}. " if summary else "Thanks, I’ve recorded the details you shared. ") + "Please message me if you have any questions or changes."
+
+
+def _explicit_currency(text: str) -> str | None:
+    """Find an unambiguous currency, respecting explicit corrections."""
+    matches = list(re.finditer(r"\b(?:USD|AED|INR|EUR|GBP|CAD|AUD)\b", text, re.I))
+    if matches:
+        accepted = [m.group().upper() for m in matches if not re.search(
+            r"\b(?:not|no|isn't|isnt)\s*$", text[max(0, m.start() - 16):m.start()], re.I
+        )]
+        return accepted[-1] if accepted and len(set(accepted)) == 1 else None
+    for symbol, code in (("US$", "USD"), ("C$", "CAD"), ("A$", "AUD"), ("₹", "INR"), ("€", "EUR"), ("£", "GBP")):
+        if symbol.casefold() in text.casefold():
+            return code
+    return None
+
+
+def _extract_explicit_budget(text: str) -> dict[str, str]:
+    """Parse a clear numeric budget from common customer wording."""
+    marker = re.search(r"\b(?:budget|price range|spend)\b", text, re.IGNORECASE)
+    segment = text[marker.end() :] if marker else text
+    segment = re.split(r"[;\n!?]|(?<!\d)\.(?!\d)", segment, maxsplit=1)[0]
+    explicit_currency = _explicit_currency(segment)
+    number = r"\d[\d,]*(?:\.\d+)?"
+    unit = r"crores?|cr|lakhs?|lacs?|lac|l|millions?|mn|m|thousands?|k"
+    range_match = re.search(
+        rf"({number})\s*({unit})?\s*(?:-|to)\s*({number})\s*({unit})?\b",
+        segment,
+        re.IGNORECASE,
+    )
+    if range_match:
+        low, high = Decimal(range_match.group(1).replace(",", "")), Decimal(
+            range_match.group(3).replace(",", "")
+        )
+        suffix = (range_match.group(4) or range_match.group(2) or "").casefold()
+        if not suffix and not (explicit_currency or "$" in segment):
+            return {}
+        multiplier = (
+            Decimal(100_000)
+            if suffix.startswith(("lakh", "lac")) or suffix == "l"
+            else Decimal(10_000_000)
+            if suffix.startswith(("crore", "cr"))
+            else Decimal(1_000_000)
+            if suffix.startswith(("million", "mn")) or suffix == "m"
+            else Decimal(1_000) if suffix else Decimal(1)
+        )
+        result = {
+            "budget_min": str(low * multiplier),
+            "budget_max": str(high * multiplier),
+        }
+        if explicit_currency:
+            result["currency"] = explicit_currency
+        return result
+    amount_match = re.search(rf"({number})\s*({unit})\b", segment, re.IGNORECASE)
+    if amount_match:
+        amount = Decimal(amount_match.group(1).replace(",", ""))
+        suffix = amount_match.group(2).casefold()
+        multiplier = (
+            Decimal(100_000)
+            if suffix.startswith(("lakh", "lac")) or suffix == "l"
+            else Decimal(10_000_000)
+            if suffix.startswith(("crore", "cr"))
+            else Decimal(1_000_000)
+            if suffix.startswith(("million", "mn")) or suffix == "m"
+            else Decimal(1_000)
+        )
+        result = {"budget_max": str(amount * multiplier)}
+        if explicit_currency:
+            result["currency"] = explicit_currency
+        return result
+    # A plain number is safe only when the customer also gave an explicit currency.
+    if explicit_currency or "$" in segment:
+        amount_match = re.search(number, segment)
+        if amount_match:
+            amount = Decimal(amount_match.group().replace(",", ""))
+            result = {"budget_max": str(amount)}
+            if explicit_currency:
+                result["currency"] = explicit_currency
+            return result
+    return {}
+
+
+def _is_location_question(text: str) -> bool:
+    return bool(re.match(
+        r"^(?:what|which|where|how|can you|could you|would you|do you|are there)\b",
+        text.strip().casefold(),
+    ))
+
+
+def _location_answer_parts(text: str) -> list[str]:
+    """Parse simple location alternatives, omitting explicitly rejected clauses."""
+    parts: list[str] = []
+    for sentence in re.split(r"[.!?;]+", text):
+        for part in re.split(r"\s+(?:or|and)\s+|,\s*", sentence, flags=re.I):
+            part = part.strip(" ,.")
+            if re.search(r"\b(?:out of (?:my |our )?budget|too expensive|cannot afford|can't afford|not interested|exclude|avoid)\b", part, re.I):
+                continue
+            part = re.sub(r"\s+(?:may\s*be|maybe|perhaps|will be good|would be good)$", "", part, flags=re.I).strip()
+            if part:
+                parts.append(part)
+    return parts
+
+
+_CANONICAL_PROPERTY_TYPES = (
+    ("apartment", "apartment"),
+    ("flat", "apartment"),
+    ("villa", "villa"),
+    ("townhouse", "townhouse"),
+    ("penthouse", "penthouse"),
+    ("duplex", "duplex"),
+    ("plot", "plot"),
+    ("land", "land"),
+    ("office", "office"),
+    ("retail", "retail"),
+    ("warehouse", "warehouse"),
+    ("godown", "warehouse"),
+)
+
+
+def _explicit_property_type(text: str) -> str | None:
+    """Return a stated property type, never a question about property types."""
+    normalized = text.strip().casefold()
+    if not normalized or re.match(r"^(?:what|which|where|how|can|could|would|do|are)\b", normalized):
+        return None
+    for phrase, canonical in _CANONICAL_PROPERTY_TYPES:
+        if re.search(rf"\b{re.escape(phrase)}\b", normalized):
+            return canonical
+    return None
+
+
+def _explicit_bedroom_range(text: str) -> tuple[int, int] | None:
+    """Extract a customer-stated bedroom configuration including bare `4-5`."""
+    normalized = text.casefold().strip()
+    match = re.search(
+        r"\b(?P<low>\d{1,2})\s*(?:-|–|—|to)\s*(?P<high>\d{1,2})\s*(?:bhk|bed(?:room)?s?)?\b",
+        normalized,
+    )
+    if match:
+        low, high = int(match.group("low")), int(match.group("high"))
+        return (low, high) if 0 <= low <= high <= 100 else None
+    match = re.search(r"\b(?P<count>\d{1,2})\s*(?:bhk|bed(?:room)?s?)\b", normalized)
+    if match:
+        count = int(match.group("count"))
+        return (count, count) if 0 <= count <= 100 else None
+    return None
+
+
+def _explicit_requirement_facts(text: str) -> list[tuple[str, Any]]:
+    """Deterministic intake facts that are safe to take from the customer's words."""
+    facts: list[tuple[str, Any]] = []
+    property_type = _explicit_property_type(text)
+    if property_type:
+        facts.append(("property_type", property_type))
+    bedrooms = _explicit_bedroom_range(text)
+    if bedrooms:
+        facts.extend((("bedrooms_min", bedrooms[0]), ("bedrooms_max", bedrooms[1])))
+    if re.search(r"\b(?:car\s*park(?:ing)?|parking)\b", text, re.IGNORECASE):
+        facts.append(("preferences", {"parking": "required"}))
+    size = _extract_property_size(text)
+    if size:
+        facts.extend(size.items())
+    return facts
+
+
+def _extract_property_size(text: str) -> dict[str, Any]:
+    amount = r"\d[\d,]*(?:\.\d+)?"
+    match = re.search(
+        rf"\b(?P<low>{amount})(?:\s*(?:-|–|—|to)\s*(?P<high>{amount}))?\s*"
+        r"(?P<unit>sq\.?\s*ft\.?|square\s+(?:feet|foot)|sq\.?\s*m\.?|square\s+met(?:er|re)s?)\b",
+        text, re.IGNORECASE,
+    )
+    if not match:
+        return {}
+    low = Decimal(match.group("low").replace(",", ""))
+    high = Decimal((match.group("high") or match.group("low")).replace(",", ""))
+    if low > high:
+        return {}
+    unit = re.sub(r"[.\s]", "", match.group("unit").casefold())
+    result: dict[str, Any] = {"size_min": str(low), "size_max": str(high),
+                              "size_unit": "sq m" if unit.startswith(("sqm", "squaremet")) else "sq ft"}
+    area_type = re.search(r"\b(built[ -]?up|plot)\s+area\b", text, re.IGNORECASE)
+    if area_type:
+        result["preferences"] = {"size_area_type": "plot area" if area_type.group(1).casefold() == "plot" else "built-up area"}
+    return result
+
+
+def _transcript_requirement_facts(
+    transcript: list[dict[str, str]], *, portfolio: bool = False
+) -> list[tuple[str, str, Any, str | None, str]]:
+    """Recover explicit answers tied to the agent's preceding intake question."""
+    recovered: list[tuple[str, str, Any, str | None, str]] = []
+    locations: list[str] = []
+    turns = transcript[-40:]
+    for index in range(1, len(turns)):
+        question = turns[index - 1]
+        answer = turns[index]
+        if question.get("role") != "assistant" or answer.get("role") != "user":
+            continue
+        prompt = (question.get("text") or "").casefold()
+        text = (answer.get("text") or "").strip()
+        normalized = text.casefold().strip(" .,!?")
+        if not text or normalized in {"hi", "hello", "hey", "okay sure", "ok sure"}:
+            continue
+        message_id = answer.get("message_id")
+        entity_type = "portfolio_asset" if portfolio else "requirement"
+
+        def add(field: str, value: Any, *, kind: str = entity_type) -> None:
+            recovered.append((kind, field, value, message_id, text))
+
+        if any(
+            phrase in normalized
+            for phrase in ("nothing right now", "nothing else", "i am done", "i'm done", "that's all", "no more questions")
+        ):
+            if portfolio:
+                add("portfolio_notes", "No additional property details shared.")
+            else:
+                add("preferences", {"additional_preferences": "none"})
+            continue
+
+        if any(term in prompt for term in ("when would", "when do you", "timeline", "move in", "complete the purchase", "complete your purchase")):
+            if portfolio:
+                add("portfolio_notes", text)
+            else:
+                add("timing_text", text, kind="requirement")
+            continue
+
+        if any(term in prompt for term in ("budget", "price range", "how much", "investment amount")):
+            budget = _extract_explicit_budget(text)
+            if portfolio:
+                amount = budget.get("value", budget.get("budget_max"))
+                if amount is not None:
+                    add("value", amount)
+                currency = budget.get("value_currency", budget.get("currency"))
+                if currency:
+                    add("value_currency", currency)
+            else:
+                for field in ("budget_min", "budget_max", "currency"):
+                    if field in budget:
+                        add(field, budget[field])
+                if "currency" not in budget and "$" not in text and (
+                    "budget_min" in budget or "budget_max" in budget
+                ):
+                    inferred = _infer_location_currency(locations)
+                    if inferred:
+                        add("currency", inferred)
+            continue
+
+        if any(term in prompt for term in ("size", "square feet", "square foot", "acreage", "area range")):
+            if not portfolio:
+                size_facts = _extract_property_size(text)
+                for field, value in size_facts.items():
+                    add(field, value)
+                if not size_facts and re.search(r"\b(?:flexible|no preference|any size)\b", text, re.I):
+                    add("preferences", {"size_preference": "flexible"})
+                continue
+            size = re.search(
+                r"(?P<amount>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>sq\.?\s*ft\.?|square\s+feet|square\s+foot|sq\.?\s*m|square\s+met(?:er|re)s?|acres?|hectares?)\b",
+                text,
+                re.IGNORECASE,
+            )
+            if size:
+                amount = size.group("amount").replace(",", "")
+                unit = size.group("unit").casefold()
+                normalized_unit = (
+                    "acre" if unit.startswith("acre") else
+                    "ha" if unit.startswith("hectare") else
+                    "sq m" if "square met" in unit or "sq m" in unit else "sq ft"
+                )
+                if portfolio:
+                    add("size", amount)
+                    add("size_unit", normalized_unit)
+                else:
+                    add("size_min", amount)
+                    add("size_max", amount)
+                    add("size_unit", normalized_unit)
+            continue
+
+        if any(term in prompt for term in (
+            "area or neighbourhood", "area or neighborhood", "preferred area", "which area",
+            "which neighborhood", "which neighbourhood", "which areas", "areas or communities",
+            "neighborhoods or areas", "neighbourhoods or areas", "location",
+        )) or re.search(r"\bwhich\b[^?]{0,40}\barea\b", prompt):
+            if _is_location_question(text):
+                continue
+            if portfolio:
+                add("location", text.removeprefix("For ").strip())
+            else:
+                location = text.removeprefix("For ").strip()
+                location = re.sub(r"\s+(?:will|would) be (?:good|fine|great|suitable)[.!]*$", "", location, flags=re.I)
+                parts = _location_answer_parts(location)
+                if not parts:
+                    continue
+                locations.extend(parts)
+                add("locations", parts)
+            continue
+
+        if any(term in prompt for term in ("own use", "investment, or another purpose", "primary objective", "what is the purpose", "own business use", "purpose for")):
+            if portfolio:
+                add("ownership_status", text)
+            else:
+                add("purpose", text, kind="requirement")
+            continue
+
+        if any(term in prompt for term in ("type of property", "type of commercial space", "what kind of property", "property type")):
+            # A customer can ask what types exist while still giving a bedroom
+            # count.  Save the count, but do not mistake the question itself for
+            # their preferred type.
+            property_type = _explicit_property_type(text)
+            if property_type:
+                add("property_type", property_type)
+            bedrooms = _explicit_bedroom_range(text)
+            if bedrooms and not portfolio:
+                add("bedrooms_min", bedrooms[0])
+                add("bedrooms_max", bedrooms[1])
+            if not portfolio and re.search(r"\b(?:car\s*park(?:ing)?|parking)\b", text, re.IGNORECASE):
+                add("preferences", {"parking": "required"})
+            continue
+
+        if any(term in prompt for term in ("amenit", "preference", "priorit", "what else would you like me to know")):
+            if portfolio:
+                add("portfolio_notes", text)
+            elif not any(word in normalized for word in ("nothing", "none", "no preference")):
+                add("preferences", {"practical_priorities": text})
+
+    return recovered
+
+
+def _transcript_transaction_type(transcript: list[dict[str, str]]) -> str | None:
+    for turn in reversed(transcript[-40:]):
+        if turn.get("role") != "user":
+            continue
+        text = (turn.get("text") or "").casefold()
+        if re.search(r"\b(rent|rental|lease|leasing|tenant)\b", text):
+            return "rent"
+        if re.search(r"\b(sell|selling|sale|seller)\b", text):
+            return "sell"
+        if re.search(r"\b(buy|buying|purchase|purchasing|invest|investment)\b", text):
+            return "buy"
+    return None
+
+
+def _infer_location_currency(locations: list[str]) -> str | None:
+    normalized = " ".join(locations).casefold()
+    india_markers = (
+        "india", "goa", "mumbai", "delhi", "surat", "gandhinagar", "ahmedabad",
+        "bengaluru", "bangalore", "chennai", "hyderabad", "pune", "kolkata",
+        "jaipur", "lucknow", "noida", "gurugram", "gurgaon",
+    )
+    uae_markers = ("uae", "united arab emirates", "dubai", "abu dhabi", "sharjah", "ajman")
+    if any(marker in normalized for marker in india_markers):
+        return "INR"
+    if any(marker in normalized for marker in uae_markers):
+        return "AED"
+    return None
 
 
 def _is_contextual_reply(text: str, previous_assistant_message: str = "") -> bool:
@@ -348,9 +813,7 @@ class ConversationWorker:
             ):
                 decision = AssistantDecision(
                     decision="answer",
-                    response_text=(
-                        "Thanks! Our team will connect with you shortly to discuss the next steps."
-                    ),
+                    response_text="Thanks! Please message us if you would like to discuss the next steps.",
                     intent=active_transaction
                     or {"buyer": "buy", "seller": "sell", "portfolio": "portfolio"}.get(
                         skill.header.intent, "general"
@@ -597,6 +1060,8 @@ class ConversationWorker:
                 }
                 for fact in facts
             ]
+            if contact.display_name:
+                known_context.append({"kind": "contact", "display_name": contact.display_name})
             active_requirement = session.scalar(
                 select(PropertyRequirement)
                 .where(
@@ -1061,6 +1526,50 @@ class ConversationWorker:
                     decision.confidence,
                 )
             else:
+                response_text = decision.response_text
+                close_requested = bool(decision.close_conversation)
+                if skill_key == "seller" and active_requirement is not None and decision.decision == "answer":
+                    previous_question = next(
+                        (turn.get("text", "") for turn in reversed(transcript[:-1])
+                         if turn.get("role") == "assistant"),
+                        "",
+                    )
+                    seller_result = _seller_closing_response(
+                        message.body_text or "", previous_question, missing_core_fields
+                    )
+                    if seller_result is not None:
+                        response_text, close_requested = seller_result
+                if skill_key == "buyer" and decision.decision == "answer":
+                    if is_finished_statement(message.body_text or "") or (
+                        active_requirement is not None and not missing_core_fields
+                        and "?" not in (message.body_text or "")
+                    ):
+                        response_text = (_buyer_closing_response(active_requirement) if active_requirement
+                                         else "Thanks, I’ve recorded the details you shared. Please message me if you have any questions or changes.")
+                        close_requested = True
+                    response_text = _buyer_targeted_followup(
+                        response_text, message.body_text or "", missing_core_fields,
+                        close=close_requested,
+                    )
+                    customer_text = message.body_text or ""
+                    if "$" in customer_text and _explicit_currency(customer_text) is None and _extract_explicit_budget(customer_text):
+                        response_text = "Thanks, I’ve noted the amount. Is that in US dollars, or another dollar currency?"
+                        close_requested = False
+                    elif _explicit_currency(customer_text) and response_text:
+                        stated_currency = _explicit_currency(customer_text)
+                        mentioned = re.findall(r"\b(?:USD|AED|INR|EUR|GBP|CAD|AUD)\b", response_text, re.I)
+                        if any(code.upper() != stated_currency for code in mentioned):
+                            response_text = f"Thanks, I’ve noted the budget currency as {stated_currency}. What would you like to share next?"
+                            close_requested = False
+                    if (close_requested and response_text and re.search(
+                        r"\b(?:will|i['’]ll|we['’]ll)\s+"
+                        r"(?:get back|follow up|contact|call|reach out)",
+                        response_text, re.I,
+                    )):
+                        response_text = (
+                            "Thanks, I’ve recorded the details you shared. "
+                            "If you’d like to discuss next steps with a team member, please let me know."
+                        )
                 eligible = mode in {"active", "canary"}
                 if mode == "canary":
                     allow = session.scalar(
@@ -1075,7 +1584,7 @@ class ConversationWorker:
                     eligible = allow is not None
                 if eligible and locked_conversation.state == "active_agent":
                     close_after_send = bool(
-                        decision.close_conversation
+                        close_requested
                         and decision.decision == "answer"
                         and locked_contact.consent_status != "opted_out"
                         and not fact_conflict
@@ -1089,7 +1598,7 @@ class ConversationWorker:
                             "Hi, I’m Varun. I help with property enquiries. Are you looking to "
                             "buy, rent, invest, sell, or discuss a property you own?"
                             if interactive_payload
-                            else decision.response_text
+                            else response_text
                         ),
                         idempotency_key=f"agent:{run.id}",
                         skill_key=skill_key,
@@ -1120,7 +1629,7 @@ class ConversationWorker:
                     session.add(
                         AgentRunDraft(
                             agent_run_id=run.id,
-                            draft_text=decision.response_text
+                            draft_text=response_text
                             or "This message needs a human review.",
                             status="pending_admin",
                             expires_at=now + timedelta(hours=24),
@@ -1164,119 +1673,109 @@ class ConversationWorker:
 
         if not isinstance(decision, AssistantDecision):
             return False
+        explicit_budget = _extract_explicit_budget(message.body_text or "")
+        raw_currency = _explicit_currency(message.body_text or "")
+        if raw_currency and re.search(r"\b(?:not|instead|currency|rather|correct|correction)\b", message.body_text or "", re.I):
+            explicit_budget["currency"] = raw_currency
+        ambiguous_dollar = "$" in (message.body_text or "") and raw_currency is None
+        explicit_requirement_facts = _explicit_requirement_facts(message.body_text or "")
         proposed_facts = list(decision.proposed_facts)
-        persisted_fact_count = 0
-        transcript_by_id = {
-            str(turn.get("message_id")): turn
-            for turn in transcript or []
-            if turn.get("message_id")
-        }
-        current_message_id = str(message.id)
-        current_text = message.body_text or ""
-
-        def normalize_evidence(value: str) -> str:
-            return " ".join(value.casefold().split())
-
-        proposed_with_sources: list[tuple[ProposedFact, uuid.UUID]] = []
-        for fact in proposed_facts:
-            is_bedroom_fact = fact.field_key in {
-                "bedrooms_min",
-                "bedrooms_max",
-                "bedrooms",
+        if ambiguous_dollar:
+            proposed_facts = [fact for fact in proposed_facts if not (
+                fact.entity_type == "requirement" and fact.field_key == "currency"
+            )]
+        if explicit_budget:
+            # Prefer the direct amount parsed from the customer's own wording
+            # over a less precise model extraction for this same message.
+            proposed_facts = [
+                fact
+                for fact in proposed_facts
+                if not (
+                    fact.entity_type == "requirement"
+                    and fact.field_key in explicit_budget
+                )
+            ]
+            proposed_facts.extend(
+                ProposedFact(
+                    entity_type="requirement",
+                    field_key=field_key,
+                    value=value,
+                    original_text=message.body_text or "",
+                    confidence=0.99,
+                )
+                for field_key, value in explicit_budget.items()
+            )
+        if explicit_requirement_facts:
+            explicit_fields = {
+                field_key
+                for field_key, _ in explicit_requirement_facts
+                if field_key != "preferences"
             }
-            if is_bedroom_fact:
-                logger.info(
-                    "conversation_bedroom_fact_received field=%s value=%r confidence=%s "
-                    "source_message_id=%s original_text=%r",
-                    fact.field_key,
-                    fact.value,
-                    fact.confidence,
-                    fact.source_message_id,
-                    fact.original_text,
+            # Customer wording is more reliable than a model guess for these
+            # closed intake fields (especially short answers such as "4-5").
+            proposed_facts = [
+                fact
+                for fact in proposed_facts
+                if not (
+                    fact.entity_type == "requirement"
+                    and fact.field_key in explicit_fields
                 )
-            source_message_id = fact.source_message_id
-            if source_message_id is None:
-                # Backward compatibility for a model response without the new
-                # evidence ID: accept it only when its quote is in this message.
-                source_message_id = current_message_id
-                source_text = current_text
-            else:
-                source_turn = transcript_by_id.get(source_message_id)
-                if source_turn is None or source_turn.get("role") != "user":
-                    if is_bedroom_fact:
-                        logger.warning(
-                            "conversation_bedroom_fact_rejected reason=invalid_source_message "
-                            "field=%s source_message_id=%s",
-                            fact.field_key,
-                            source_message_id,
-                        )
-                    logger.info(
-                        "conversation_fact_skipped field=%s reason=invalid_source_message",
-                        fact.field_key,
-                    )
-                    continue
-                source_text = source_turn.get("text", "")
-
-            quote = normalize_evidence(fact.original_text)
-            if not quote or quote not in normalize_evidence(source_text):
-                if is_bedroom_fact:
-                    logger.warning(
-                        "conversation_bedroom_fact_rejected reason=source_quote_mismatch "
-                        "field=%s value=%r source_message_id=%s original_text=%r",
-                        fact.field_key,
-                        fact.value,
-                        source_message_id,
-                        fact.original_text,
-                    )
-                logger.info(
-                    "conversation_fact_skipped field=%s reason=source_quote_mismatch",
-                    fact.field_key,
+            ]
+            proposed_facts.extend(
+                ProposedFact(
+                    entity_type="requirement",
+                    field_key=field_key,
+                    value=value,
+                    original_text=message.body_text or "",
+                    confidence=0.99,
                 )
-                continue
-            if (
-                fact.entity_type == "requirement"
-                and fact.field_key == "timing_text"
-                and not _EXPLICIT_TIMING_RE.search(fact.original_text)
-            ):
-                logger.info(
-                    "conversation_fact_skipped field=%s reason=no_explicit_timing_evidence",
-                    fact.field_key,
-                )
-                continue
+                for field_key, value in explicit_requirement_facts
+            )
+        proposed_with_sources: list[tuple[ProposedFact, uuid.UUID]] = [
+            (fact, message.id) for fact in proposed_facts
+        ]
+        recovered_facts = _transcript_requirement_facts(
+            transcript or [],
+            portfolio=(skill_key == "portfolio" or decision.intent == "portfolio"),
+        )
+        for entity_type, field_key, value, source_message_id, original_text in recovered_facts:
             try:
-                proposed_with_sources.append((fact, uuid.UUID(source_message_id)))
-            except ValueError:
-                logger.info(
-                    "conversation_fact_skipped field=%s reason=invalid_source_message_id",
-                    fact.field_key,
+                proposed = ProposedFact(
+                    entity_type=entity_type,
+                    field_key=field_key,
+                    value=value,
+                    original_text=original_text,
+                    confidence=0.99,
                 )
-        transcript_position = {
-            str(turn.get("message_id")): index
-            for index, turn in enumerate(transcript or [])
+                proposed_with_sources.append(
+                    (
+                        proposed,
+                        uuid.UUID(source_message_id) if source_message_id else message.id,
+                    )
+                )
+            except (ValueError, TypeError):
+                logger.info(
+                    "conversation_transcript_fact_skipped field=%s reason=invalid_extracted_value",
+                    field_key,
+                )
+        # Keep replayed location answers in transcript order. The source-message
+        # guard below protects every field from stale replayed answers.
+        transcript_order = {
+            turn.get("message_id"): index for index, turn in enumerate(transcript or [])
             if turn.get("message_id")
         }
-        latest_field_fact: dict[tuple[str, str], tuple[int, int]] = {}
-        for index, (fact, source_message_id) in enumerate(proposed_with_sources):
-            field_identity = (fact.entity_type, fact.field_key)
-            source_position = transcript_position.get(str(source_message_id), -1)
-            previous = latest_field_fact.get(field_identity)
-            if previous is None or source_position >= previous[0]:
-                latest_field_fact[field_identity] = (source_position, index)
-        latest_fact_indexes = {index for _, index in latest_field_fact.values()}
-        for index, (fact, _) in enumerate(proposed_with_sources):
-            if fact.field_key in {"bedrooms_min", "bedrooms_max"} and index not in latest_fact_indexes:
-                logger.info(
-                    "conversation_bedroom_fact_skipped reason=superseded_by_newer_message "
-                    "field=%s value=%r source_message_id=%s",
-                    fact.field_key,
-                    fact.value,
-                    fact.source_message_id,
-                )
-        proposed_with_sources = [
-            item
-            for index, item in enumerate(proposed_with_sources)
-            if index in latest_fact_indexes
-        ]
+        location_facts = [item for item in proposed_with_sources if item[0].field_key == "locations"]
+        proposed_with_sources = [item for item in proposed_with_sources if item[0].field_key != "locations"]
+        location_facts.sort(key=lambda item: transcript_order.get(str(item[1]), len(transcript_order)))
+        proposed_with_sources.extend(location_facts)
+        if recovered_facts:
+            logger.info(
+                "conversation_transcript_facts_recovered conversation_id=%s count=%s "
+                "fields=%s",
+                conversation.id,
+                len(recovered_facts),
+                sorted({fact[1] for fact in recovered_facts}),
+            )
         active_transaction = session.scalar(
             select(PropertyRequirement.transaction_type)
             .where(
@@ -1343,11 +1842,11 @@ class ConversationWorker:
             if (
                 proposed.field_key not in allowed_fields[proposed.entity_type]
             ):
-                logger.info(
-                    "conversation_fact_skipped field=%s reason=unsupported_field",
-                    proposed.field_key,
-                )
                 continue
+            if proposed.field_key in {"locations", "location"}:
+                source_message = session.get(Message, source_message_id)
+                if source_message is not None and _is_location_question(source_message.body_text or ""):
+                    continue
             projection: Any
             if proposed.entity_type == "requirement":
                 transaction = (
@@ -1551,6 +2050,12 @@ class ConversationWorker:
                 "original_text": proposed.original_text,
             }
             if current is not None:
+                if current.source_message_id and current.source_message_id != source_message_id:
+                    prior_source = session.get(Message, current.source_message_id)
+                    incoming_source = session.get(Message, source_message_id)
+                    if (prior_source is not None and incoming_source is not None
+                            and incoming_source.created_at < prior_source.created_at):
+                        continue
                 current_value = current.value_json
                 stored_value = (
                     current_value.get("value") if isinstance(current_value, dict) else current_value

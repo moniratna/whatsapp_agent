@@ -43,6 +43,7 @@ class Contact(TimestampMixin, Base):
     __tablename__ = "contacts"
     __table_args__ = (
         UniqueConstraint("provider_account_id", "phone_e164", name="uq_contacts_account_phone"),
+        UniqueConstraint("provider_account_id", "provider_chat_id", name="uq_contacts_account_chat"),
         CheckConstraint(
             "consent_status IN ('unknown','opted_in','opted_out')", name="ck_contacts_consent"
         ),
@@ -54,7 +55,8 @@ class Contact(TimestampMixin, Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     provider_account_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default")
-    phone_e164: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    phone_e164: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    provider_chat_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     display_name: Mapped[str | None] = mapped_column(String(256))
     preferred_language: Mapped[str | None] = mapped_column(String(32))
     consent_status: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown")

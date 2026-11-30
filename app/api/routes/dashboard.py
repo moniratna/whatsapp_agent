@@ -2,7 +2,6 @@
 
 from collections import Counter
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 import hmac
 import json
 from typing import Annotated, Any
@@ -13,8 +12,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import DbSession
-from app.analytics.sentiment import classify_sentiment
 from app.auth.identity import AdminPrincipal, ensure_admin_user
+from app.analytics.chat_summary import BedrockChatSummarizer
 from app.config.settings import Settings, get_settings
 from app.db.models import (
     AuditEvent,
@@ -75,27 +74,7 @@ def _audit_read(session: Session, principal: AdminPrincipal, action: str, entity
     session.commit()
 
 
-def _backfill_message_sentiment(session: Session) -> None:
-    """Annotate legacy inbound messages so sentiment charts include older conversations."""
-    messages = list(
-        session.scalars(
-            select(Message)
-            .where(
-                Message.direction == "inbound",
-                Message.sender_type == "customer",
-                Message.sentiment.is_(None),
-            )
-            .order_by(Message.created_at, Message.id)
-            .limit(5000)
-        )
-    )
-    for message in messages:
-        sentiment, confidence = classify_sentiment(message.body_text or "")
-        message.sentiment = sentiment
-        message.sentiment_confidence = Decimal(str(confidence))
-
-
-def _customer(session: Session, contact: Contact) -> dict[str, Any]:
+def _customer(session: Session, contact: Contact, *, include_history: bool = False) -> dict[str, Any]:
     requirements = list(session.scalars(select(PropertyRequirement).where(
         PropertyRequirement.contact_id == contact.id, PropertyRequirement.status == "active"
     ).order_by(PropertyRequirement.updated_at.desc())))
@@ -124,11 +103,9 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
     )
     crm_links = list(session.scalars(select(CrmLink).where(CrmLink.contact_id == contact.id)))
     portfolio = list(session.scalars(select(PortfolioAsset).where(PortfolioAsset.contact_id == contact.id)))
-    facts = list(session.scalars(select(ContextFact).where(
-        ContextFact.contact_id == contact.id, ContextFact.superseded_at.is_(None),
-        ContextFact.confidence.is_not(None)
-    )))
-    confidence = round(sum(float(f.confidence) for f in facts) / len(facts) * 100) if facts else None
+    # Historical scores mix model estimates and hard-coded heuristic scores. They are
+    # not calibrated and must not be displayed as a probability of correctness.
+    confidence = None
     location_data = (requirement.locations or []) if requirement else []
     locations = _location_labels(location_data)
     phone = contact.phone_e164
@@ -149,11 +126,34 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
         intent = "Sell property"
     size = "Not specified"
     if requirement and (requirement.size_min is not None or requirement.size_max is not None):
-        low = requirement.size_min if requirement.size_min is not None else requirement.size_max
-        high = requirement.size_max if requirement.size_max is not None else requirement.size_min
+        low, high = requirement.size_min, requirement.size_max
         unit = f" {requirement.size_unit}" if requirement.size_unit else ""
-        size = f"{low:,.0f}" if low == high else f"{low:,.0f}–{high:,.0f}"
+        if low is None:
+            size = f"Up to {high:,.2f}".rstrip("0").rstrip(".")
+        elif high is None:
+            size = f"{low:,.2f}".rstrip("0").rstrip(".") + "+"
+        else:
+            format_size = lambda value: f"{value:,.2f}".rstrip("0").rstrip(".")
+            size = format_size(low) if low == high else f"{format_size(low)}–{format_size(high)}"
         size += unit
+        area_type = (requirement.preferences or {}).get("size_area_type")
+        if area_type in {"plot area", "built-up area"}:
+            size += f" ({area_type})"
+    elif requirement and (requirement.preferences or {}).get("size_preference") == "flexible":
+        size = "Flexible"
+    bedrooms = "Not specified"
+    if requirement:
+        if requirement.property_type and any(
+            term in requirement.property_type.casefold() for term in ("plot", "land")
+        ):
+            bedrooms = "Not applicable"
+        elif requirement.bedrooms_min is not None and requirement.bedrooms_max is not None:
+            bedrooms = (str(requirement.bedrooms_min) if requirement.bedrooms_min == requirement.bedrooms_max
+                        else f"{requirement.bedrooms_min}–{requirement.bedrooms_max}")
+        elif requirement.bedrooms_min is not None:
+            bedrooms = f"{requirement.bedrooms_min}+"
+        elif requirement.bedrooms_max is not None:
+            bedrooms = f"Up to {requirement.bedrooms_max}"
     crm_statuses = [link.sync_status for link in crm_links]
     crm = "Synced" if "synced" in crm_statuses else ("Failed" if "failed" in crm_statuses else "Pending")
     result: dict[str, Any] = {
@@ -163,7 +163,7 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
         "budget": (f"{requirement.currency or ''} {requirement.budget_max:,.0f}".strip()
                    if requirement and requirement.budget_max is not None else "Not specified"),
         "sentiment": latest_sentiment.title() if latest_sentiment else "Unknown",
-        "confidence": confidence, "crm": crm,
+        "confidence": confidence, "confidenceStatus": "not_calibrated", "crm": crm,
         "lastActive": conversation.updated_at.isoformat() if conversation else None,
         "joined": contact.created_at.isoformat() if contact.created_at else None,
         "propertyType": requirement.property_type if requirement and requirement.property_type else "Not specified",
@@ -199,7 +199,7 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
                        "customer": "CUSTOMER", "automated_agent": "AI", "admin": "HUMAN", "system": "SYSTEM"
                    }.get(message.sender_type, "SYSTEM"),
                    "content": message.body_text or "", "sentiment": message.sentiment,
-                   "confidence": float(message.sentiment_confidence) * 100 if message.sentiment_confidence is not None else None,
+                   "confidence": None,
                    "time": message.created_at.isoformat()} for message in messages if message.body_text],
         "notes": requirement.notes if requirement else None,
         "crmExternalId": next((link.external_contact_id for link in crm_links if link.external_contact_id), None),
@@ -216,6 +216,36 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
                        "currency": asset.value_currency, "status": asset.status, "intent": asset.ownership_status}
                       for asset in portfolio],
     }
+    if include_history:
+        history_facts = list(session.scalars(
+            select(ContextFact).where(ContextFact.contact_id == contact.id)
+            .order_by(ContextFact.valid_from, ContextFact.created_at, ContextFact.id)
+        ))
+        message_ids = {fact.source_message_id for fact in history_facts if fact.source_message_id}
+        source_messages = {
+            message.id: message
+            for message in session.scalars(
+                select(Message).join(Conversation, Message.conversation_id == Conversation.id)
+                .where(Conversation.contact_id == contact.id, Message.id.in_(message_ids))
+            )
+        } if message_ids else {}
+        previous_values: dict[tuple[str, UUID, str], Any] = {}
+        history = []
+        for fact in history_facts:
+            key = (fact.entity_type, fact.entity_id, fact.field_key)
+            value = fact.value_json.get("value") if isinstance(fact.value_json, dict) and "value" in fact.value_json else fact.value_json
+            source = source_messages.get(fact.source_message_id)
+            history.append({
+                "id": str(fact.id), "entityType": fact.entity_type, "entityId": str(fact.entity_id),
+                "field": fact.field_key, "previousValue": previous_values.get(key),
+                "value": value, "changedAt": fact.valid_from.isoformat() if fact.valid_from else None,
+                "supersededAt": fact.superseded_at.isoformat() if fact.superseded_at else None,
+                "sourceType": fact.source_type,
+                "sourceMessage": source.body_text if source else None,
+                "sourceMessageAt": source.created_at.isoformat() if source and source.created_at else None,
+            })
+            previous_values[key] = value
+        result["fieldHistory"] = list(reversed(history))
     return result
 
 
@@ -223,7 +253,6 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
 def customers(session: DbSession, principal: ReadAdmin,
               q: str | None = None, intent: str | None = None,
               skip: int = Query(default=0, ge=0), limit: int = Query(default=25, ge=1, le=100)) -> dict[str, Any]:
-    _backfill_message_sentiment(session)
     query = select(Contact).where(Contact.retention_state == "active")
     contacts = list(session.scalars(query.order_by(Contact.updated_at.desc())))
     rows = [_customer(session, contact) for contact in contacts]
@@ -241,19 +270,61 @@ def customers(session: DbSession, principal: ReadAdmin,
 
 @router.get("/customers/{contact_id}")
 def customer(contact_id: UUID, session: DbSession, principal: ReadAdmin) -> dict[str, Any]:
-    _backfill_message_sentiment(session)
     contact = session.get(Contact, contact_id)
     if contact is None:
         raise HTTPException(status_code=404, detail="customer not found")
-    result = _customer(session, contact)
+    result = _customer(session, contact, include_history=True)
     _audit_read(session, principal, "dashboard.customer_profile_read", "contact", str(contact_id))
     return result
+
+
+@router.post("/customers/{contact_id}/chat-summary")
+def summarize_customer_chat(
+    contact_id: UUID, session: DbSession, principal: ReadAdmin,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, Any]:
+    contact = session.get(Contact, contact_id)
+    if contact is None or contact.retention_state != "active":
+        raise HTTPException(status_code=404, detail="Customer not found")
+    conversation = session.scalar(
+        select(Conversation).where(Conversation.contact_id == contact_id)
+        .order_by(Conversation.updated_at.desc(), Conversation.id.desc()).limit(1)
+    )
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="No conversation found for this customer")
+    messages = list(session.scalars(
+        select(Message).where(
+            Message.conversation_id == conversation.id,
+            Message.body_text.is_not(None),
+            ((Message.direction == "inbound") & (Message.sender_type == "customer"))
+            | ((Message.direction == "outbound")
+               & Message.sender_type.in_(("automated_agent", "admin"))
+               & Message.delivery_status.in_(("accepted", "server", "device", "read", "played"))),
+        ).order_by(Message.created_at.desc(), Message.id.desc()).limit(81)
+    ))
+    truncated = len(messages) > 80
+    messages = list(reversed(messages[:80]))
+    transcript = []
+    for message in messages:
+        body = (message.body_text or "").strip()
+        if not body:
+            continue
+        if len(body) > 1000:
+            truncated = True
+        transcript.append({"speaker": "customer" if message.direction == "inbound" else "agent", "text": body[:1000]})
+    if not transcript:
+        raise HTTPException(status_code=422, detail="No customer-visible text messages to summarize")
+    _audit_read(session, principal, "dashboard.chat_summary_requested", "conversation", str(conversation.id))
+    try:
+        summary = BedrockChatSummarizer(settings).summarize(transcript)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat summary is temporarily unavailable") from exc
+    return {"summary": summary, "messageCount": len(transcript), "truncated": truncated}
 
 
 @router.get("/summary")
 def summary(session: DbSession, principal: ReadAdmin,
             days: int = Query(default=30, ge=1, le=365)) -> dict[str, Any]:
-    _backfill_message_sentiment(session)
     contacts = list(session.scalars(select(Contact).where(Contact.retention_state == "active")))
     total = len(contacts)
     since = datetime.now(UTC) - timedelta(days=days)
@@ -265,12 +336,9 @@ def summary(session: DbSession, principal: ReadAdmin,
     intents = Counter()
     for req in session.scalars(select(PropertyRequirement).where(PropertyRequirement.status == "active")):
         intents[req.transaction_type] += 1
-    confidences = [float(value) for value in session.scalars(select(ContextFact.confidence).where(
-        ContextFact.superseded_at.is_(None), ContextFact.confidence.is_not(None)
-    ))]
-    average_confidence = round(sum(confidences) * 100 / len(confidences)) if confidences else None
+    average_confidence = None
     sentiment_counts = Counter(session.scalars(select(Message.sentiment).where(
-        Message.direction == "inbound", Message.sentiment.is_not(None)
+        Message.direction == "inbound", Message.sender_type == "customer", Message.sentiment.is_not(None)
     )))
     analyzed_sentiments = sum(sentiment_counts.values())
     result = {"totalCustomers": total, "qualifiedLeads": qualified,
@@ -278,7 +346,7 @@ def summary(session: DbSession, principal: ReadAdmin,
             "crmSynced": synced, "crmSyncPct": round(synced * 100 / total) if total else 0,
             "customerGrowthPct": None, "qualifiedGrowthPct": None, "newCustomers": new_count,
             "buyIntentPct": round(intents["buy"] * 100 / sum(intents.values())) if sum(intents.values()) else 0,
-            "growthIntentPct": None, "averageConfidence": average_confidence,
+            "growthIntentPct": None, "averageConfidence": average_confidence, "confidenceStatus": "not_calibrated",
             "sentimentCounts": dict(sentiment_counts),
             "intentCounts": dict(intents)}
     _audit_read(session, principal, "dashboard.summary_read", "dashboard", "summary")
@@ -288,13 +356,12 @@ def summary(session: DbSession, principal: ReadAdmin,
 @router.get("/reports")
 def reports(session: DbSession, principal: ReadAdmin,
             days: int = Query(default=30, ge=1, le=365)) -> dict[str, Any]:
-    _backfill_message_sentiment(session)
     contacts = list(session.scalars(select(Contact).where(Contact.retention_state == "active")))
     by_day = Counter(c.created_at.date().isoformat() for c in contacts if c.created_at)
     requirements = list(session.scalars(select(PropertyRequirement).where(PropertyRequirement.status == "active")))
     intent = Counter(r.transaction_type for r in requirements)
     sentiment_counts = Counter(session.scalars(select(Message.sentiment).where(
-        Message.direction == "inbound", Message.sentiment.is_not(None)
+        Message.direction == "inbound", Message.sender_type == "customer", Message.sentiment.is_not(None)
     )))
     analyzed_sentiments = sum(sentiment_counts.values())
     sentiment_distribution = [
@@ -303,15 +370,7 @@ def reports(session: DbSession, principal: ReadAdmin,
         for label in ("positive", "neutral", "negative", "frustrated")
         if sentiment_counts[label]
     ]
-    confidence_values = [float(value) for value in session.scalars(select(ContextFact.confidence).where(
-        ContextFact.superseded_at.is_(None), ContextFact.confidence.is_not(None)
-    ))]
-    confidence_buckets = Counter(min(4, int(value * 5)) for value in confidence_values)
-    confidence_distribution = [
-        {"label": f"{index * 20}–{(index + 1) * 20}%", "count": confidence_buckets[index],
-         "percentage": round(confidence_buckets[index] * 100 / len(confidence_values))}
-        for index in range(5) if confidence_values
-    ]
+    confidence_distribution: list[dict[str, Any]] = []
     total = max(1, sum(intent.values()))
     intent_labels = {"buy": "Buy property", "rent": "Rent property", "sell": "Sell property"}
     breakdown = lambda counts: [{"label": intent_labels.get(key, key), "count": count, "percentage": round(count * 100 / total)} for key, count in counts.items()]
@@ -319,7 +378,7 @@ def reports(session: DbSession, principal: ReadAdmin,
             "intentDistribution": breakdown(intent), "sentimentDistribution": sentiment_distribution,
             "investmentPurpose": breakdown(Counter(r.purpose for r in requirements if r.purpose)),
             "confidenceDistribution": confidence_distribution,
-            "averageConfidence": round(sum(confidence_values) * 100 / len(confidence_values)) if confidence_values else None,
+            "averageConfidence": None, "confidenceStatus": "not_calibrated",
             "positiveSentimentPct": round(sentiment_counts["positive"] * 100 / analyzed_sentiments) if analyzed_sentiments else None,
             "buyIntentPct": round(intent.get("buy", 0) * 100 / total),
             "growthIntentPct": None, "newCustomers": sum(1 for c in contacts if c.created_at and c.created_at.date() >= (datetime.now(UTC) - timedelta(days=days)).date()),
@@ -344,8 +403,8 @@ def review_tasks(session: DbSession, principal: ReadAdmin,
         assignee = session.get(AdminUser, handover.assigned_admin_id) if handover.assigned_admin_id else None
         last_message = session.scalar(select(Message).where(Message.conversation_id == conversation.id, Message.direction == "inbound").order_by(Message.created_at.desc()).limit(1))
         requirements = list(session.scalars(select(PropertyRequirement).where(PropertyRequirement.contact_id == contact.id, PropertyRequirement.status == "active")))
-        results.append({"id": str(conversation.id), "clientId": str(contact.id), "name": contact.display_name or contact.phone_e164,
-                        "phone": contact.phone_e164, "status": handover.status.upper(), "reason": handover.reason_summary or handover.reason_code,
+        results.append({"id": str(conversation.id), "clientId": str(contact.id), "name": contact.display_name or contact.phone_e164 or "WhatsApp contact",
+                        "phone": contact.phone_e164 or "Not shared", "status": handover.status.upper(), "reason": handover.reason_summary or handover.reason_code,
                         "assignedTo": assignee.display_name if assignee else None, "createdAt": handover.opened_at.isoformat(),
                         "latestCustomerMessage": last_message.body_text if last_message else None,
                         "requirements": [{"transaction_type": r.transaction_type, "property_type": r.property_type,
