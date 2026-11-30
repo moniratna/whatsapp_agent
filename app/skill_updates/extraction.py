@@ -267,6 +267,7 @@ class SkillUpdateExtractor:
         ]
         request = LearningReviewRequest(
             source_conversation_type=snapshot.source_type,
+            reviewer_instructions=active_skills["skill_reviewer"].instructions,
             snapshot=snapshot.payload(),
             active_skills={
                 key: skill.instructions

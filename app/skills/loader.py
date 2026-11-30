@@ -49,13 +49,35 @@ def parse_skill_text(text: str, filename: str) -> Skill:
         raise SkillValidationError(f"{filename}: missing YAML front matter")
     # Keep the skill format intentionally small and dependency-free.
     values: dict[str, object] = {}
-    for line in match.group("header").splitlines():
+    lines = match.group("header").splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
         if not line.strip():
             continue
         key, separator, value = line.partition(":")
         if not separator:
             raise SkillValidationError(f"{filename}: invalid header line")
         value = value.strip()
+        # Accept a flow-list opener on the line after its key, as used by
+        # buyer/SKILL.md (`triggers:` followed by `[` on the next line).
+        if not value and index < len(lines) and lines[index].strip() == "[":
+            value = "["
+            index += 1
+        # The buyer skill uses YAML's multiline flow-list style. Collect it
+        # before parsing so continuation lines are not mistaken for keys.
+        if value.startswith("[") and not value.endswith("]"):
+            parts = [value]
+            while index < len(lines):
+                continuation = lines[index].strip()
+                index += 1
+                parts.append(continuation)
+                if continuation.endswith("]"):
+                    break
+            value = " ".join(parts)
+            if not value.endswith("]"):
+                raise SkillValidationError(f"{filename}: invalid header line")
         if value.startswith("[") and value.endswith("]"):
             values[key.strip()] = [
                 part.strip().strip("\"'") for part in value[1:-1].split(",") if part.strip()
@@ -114,8 +136,17 @@ def select_skill(text: str, skills: dict[str, Skill]) -> Skill:
         skill
         for skill in skills.values()
         if skill.header.intent != "skill_reviewer"
-        and any(trigger.casefold() in normalized for trigger in skill.header.triggers)
+        and any(
+            re.search(r"(?<!\w)" + re.escape(trigger.casefold()) + r"(?!\w)", normalized)
+            for trigger in skill.header.triggers
+        )
     ]
+    if any(skill.header.key == "unknown" for skill in matched):
+        return skills["unknown"]
+    # A greeting or generic interest must not mask a clear buyer or seller intent.
+    specific = [skill for skill in matched if skill.header.key != "general"]
+    if len(specific) == 1:
+        return specific[0]
     if len(matched) > 1:
         return skills["unknown"]
     return matched[0] if matched else skills["unknown"]

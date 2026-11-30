@@ -43,6 +43,7 @@ class Contact(TimestampMixin, Base):
     __tablename__ = "contacts"
     __table_args__ = (
         UniqueConstraint("provider_account_id", "phone_e164", name="uq_contacts_account_phone"),
+        UniqueConstraint("provider_account_id", "provider_chat_id", name="uq_contacts_account_chat"),
         CheckConstraint(
             "consent_status IN ('unknown','opted_in','opted_out')", name="ck_contacts_consent"
         ),
@@ -54,7 +55,8 @@ class Contact(TimestampMixin, Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     provider_account_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default")
-    phone_e164: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    phone_e164: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    provider_chat_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     display_name: Mapped[str | None] = mapped_column(String(256))
     preferred_language: Mapped[str | None] = mapped_column(String(32))
     consent_status: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown")
@@ -90,6 +92,19 @@ class Conversation(TimestampMixin, Base):
     last_outbound_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+
+class ConversationMemory(TimestampMixin, Base):
+    """Rolling LLM summary for older turns in one conversation."""
+
+    __tablename__ = "conversation_memories"
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    summarized_through_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    summarized_through_message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
 
 
 class AdminUser(TimestampMixin, Base):

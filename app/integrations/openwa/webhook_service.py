@@ -1,14 +1,15 @@
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.analytics.sentiment import classify_sentiment
+from app.conversations.closing import is_closing_acknowledgement
 from app.db.models import (
     Contact,
     Conversation,
@@ -40,16 +41,37 @@ def _insert_deduplicated(session: Session, values: dict[str, Any]) -> Any:
     ).values(**values)
     statement = statement.on_conflict_do_nothing(
         index_elements=["integration", "external_event_id"],
-        index_where=(
-            (IntegrationEvent.direction == "inbound")
-            & IntegrationEvent.external_event_id.is_not(None)
-        ),
+        index_where=text("direction = 'inbound' AND external_event_id IS NOT NULL"),
     ).returning(IntegrationEvent.id)
     return session.execute(statement).scalar_one_or_none()
 
 
-def _upsert_contact(session: Session, provider_id: str, phone: str) -> Contact:
+def _upsert_contact(session: Session, provider_id: str, phone: str | None, chat_id: str) -> Contact:
     bind = session.get_bind()
+    if chat_id.endswith("@lid"):
+        existing = session.scalar(select(Contact).where(
+            Contact.provider_account_id == provider_id, Contact.provider_chat_id == chat_id
+        ).with_for_update())
+        if existing is not None:
+            if phone and not existing.phone_e164:
+                owner = session.scalar(select(Contact.id).where(
+                    Contact.provider_account_id == provider_id, Contact.phone_e164 == phone
+                ))
+                if owner is None:
+                    existing.phone_e164 = phone
+            return existing
+    if phone is None:
+        statement = (pg_insert if bind.dialect.name == "postgresql" else sqlite_insert)(Contact).values(
+            provider_account_id=provider_id, provider_chat_id=chat_id, phone_e164=None,
+            consent_status="unknown", retention_state="active",
+        ).on_conflict_do_nothing(index_elements=["provider_account_id", "provider_chat_id"])
+        session.execute(statement)
+        contact = session.scalar(select(Contact).where(
+            Contact.provider_account_id == provider_id, Contact.provider_chat_id == chat_id
+        ).with_for_update())
+        if contact is None:
+            raise RuntimeError("contact_upsert_failed")
+        return contact
     statement = (pg_insert if bind.dialect.name == "postgresql" else sqlite_insert)(Contact).values(
         provider_account_id=provider_id,
         phone_e164=phone,
@@ -283,8 +305,25 @@ def accept_openwa_event(session: Session, envelope: OpenWaEnvelope) -> bool:
         )
         return True
 
-    contact = _upsert_contact(session, normalized.provider_account_id, normalized.sender_phone_e164)
-    conversation = _find_or_create_conversation(session, contact, normalized.sender_chat_id)
+    contact = _upsert_contact(session, normalized.provider_account_id, normalized.sender_phone_e164, normalized.sender_chat_id)
+    active_conversation = session.scalar(select(Conversation).where(
+        Conversation.contact_id == contact.id, Conversation.state != "closed"
+    ).order_by(Conversation.updated_at.desc()).limit(1).with_for_update())
+    closed_conversation = None
+    if active_conversation is None and normalized.message_type in {"text", "chat"} and is_closing_acknowledgement(normalized.body_text or ""):
+        closed_conversation = session.scalar(select(Conversation).where(
+            Conversation.contact_id == contact.id, Conversation.state == "closed",
+            Conversation.closed_at >= datetime.now(UTC) - timedelta(hours=24),
+            Conversation.provider_thread_id == normalized.sender_chat_id,
+        ).order_by(Conversation.closed_at.desc()).limit(1).with_for_update())
+        if closed_conversation is not None:
+            last_reply = session.scalar(select(Message).where(
+                Message.conversation_id == closed_conversation.id, Message.direction == "outbound",
+                Message.delivery_status.in_(("accepted", "server", "device", "read", "played")),
+            ).order_by(Message.created_at.desc(), Message.id.desc()).limit(1))
+            if last_reply is None or "?" in (last_reply.body_text or ""):
+                closed_conversation = None
+    conversation = active_conversation or closed_conversation or _find_or_create_conversation(session, contact, normalized.sender_chat_id)
     timestamp = timestamp_from_milliseconds(normalized.provider_timestamp_ms)
     sentiment, sentiment_confidence = classify_sentiment(normalized.body_text or "")
     message = Message(
@@ -304,8 +343,9 @@ def accept_openwa_event(session: Session, envelope: OpenWaEnvelope) -> bool:
     session.flush()
     # Queue application processing in the same commit as the durable message.
     # The processor uses a separate integration namespace from the WA send outbox.
-    session.add(
-        IntegrationEvent(
+    if closed_conversation is None:
+        session.add(
+          IntegrationEvent(
             integration="app",
             direction="outbound",
             event_type="conversation.process_message",
@@ -314,8 +354,8 @@ def accept_openwa_event(session: Session, envelope: OpenWaEnvelope) -> bool:
             aggregate_id=conversation.id,
             payload_json={"message_id": str(message.id)},
             status="pending",
+          )
         )
-    )
     if normalized.attachment:
         session.add(
             MessageAttachment(

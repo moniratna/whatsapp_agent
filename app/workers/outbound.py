@@ -210,7 +210,13 @@ class OutboundWorker:
                 started_at=now,
             )
             session.add(attempt)
-            chat_id = f"{contact.phone_e164.lstrip('+')}@c.us"
+            chat_id = conversation.provider_thread_id or contact.provider_chat_id
+            if not chat_id and contact.phone_e164:
+                chat_id = f"{contact.phone_e164.lstrip('+')}@c.us"
+            if not chat_id:
+                self._fail_without_send(event, "outbound_chat_id_missing", now)
+                message.delivery_status = "failed"
+                return None
             logger.info(
                 "outbound_send_started event_id=%s message_id=%s conversation_id=%s "
                 "attempt=%s transport=%s",
@@ -439,6 +445,13 @@ class OutboundWorker:
             conversation = session.get(Conversation, message.conversation_id)
             if conversation is not None:
                 conversation.last_outbound_at = now
+                newer_inbound = session.scalar(
+                    select(Message.id).where(
+                        Message.conversation_id == conversation.id,
+                        Message.direction == "inbound",
+                        Message.created_at > message.created_at,
+                    ).limit(1)
+                )
                 if (
                     message.sender_type == "automated_agent"
                     and bool(
@@ -447,6 +460,7 @@ class OutboundWorker:
                         else False
                     )
                     and conversation.state == "active_agent"
+                    and newer_inbound is None
                 ):
                     conversation.state = "closed"
                     conversation.closed_at = now

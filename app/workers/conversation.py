@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import Settings
 from app.conversations.outbound import enqueue_outbound_message
+from app.conversations.names import clean_stored_customer_name
 from app.db.models import (
     AdminContextNote,
     AgentRun,
@@ -25,6 +26,7 @@ from app.db.models import (
     Contact,
     ContextFact,
     Conversation,
+    ConversationMemory,
     HandoverCase,
     IntegrationEvent,
     Message,
@@ -32,10 +34,29 @@ from app.db.models import (
     PropertyRequirement,
     RuntimeControl,
 )
-from app.integrations.bedrock.provider import LlmPort, is_rental_transaction_intent
+from app.integrations.bedrock.provider import (
+    LlmPort,
+    ProposedFact,
+    is_rental_transaction_intent,
+)
 from app.skills.loader import load_skills, select_skill
 
 logger = logging.getLogger("whatsapp_assistant.conversation_worker")
+_MEMORY_BATCH_MAX_MESSAGES = 40
+_MEMORY_BATCH_MAX_CHARACTERS = 16_000
+_MEMORY_BATCHES_PER_EVENT = 3
+_MEMORY_SUMMARY_MAX_CHARACTERS = 6_000
+_EXPLICIT_TIMING_RE = re.compile(
+    r"\b(?:today|tomorrow|asap|immediately|this (?:week|month|year|weekend)|"
+    r"next (?:week|month|year|weekend)|end of (?:this|next|the) (?:week|month|year)|"
+    r"(?:in|within|after|before|by)\s+(?:\d+|one|two|three|four|five|six|seven|"
+    r"eight|nine|ten|a|an|few|several)\s+"
+    r"(?:days?|weeks?|months?|years?)|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|"
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\s+\d{1,2}(?:,?\s+\d{4})?)\b",
+    re.IGNORECASE,
+)
 
 
 def _handover_reason_fields(reason: str | None) -> tuple[str, str | None]:
@@ -46,6 +67,22 @@ def _handover_reason_fields(reason: str | None) -> tuple[str, str | None]:
 
 
 def _requirement_missing_core_fields(requirement: PropertyRequirement) -> list[str]:
+    if requirement.transaction_type == "sell":
+        missing = []
+        if not requirement.locations:
+            missing.append("location")
+        if not requirement.property_type:
+            missing.append("property type")
+        if requirement.budget_min is None and requirement.budget_max is None:
+            missing.append("asking price")
+        if not requirement.timing_text:
+            missing.append("timing")
+        preferences = requirement.preferences or {}
+        if not any(preferences.get(key) for key in (
+            "ownership_status", "ownership", "owner", "is_owner", "authorized_representative"
+        )):
+            missing.append("ownership or authorization")
+        return missing
     missing: list[str] = []
     if not requirement.purpose:
         missing.append("purpose")
@@ -56,14 +93,17 @@ def _requirement_missing_core_fields(requirement: PropertyRequirement) -> list[s
     bedroom_preferences = requirement.preferences or {}
     property_type = (requirement.property_type or "").casefold()
     bedroom_required = not any(term in property_type for term in ("plot", "land"))
+    bedroom_configuration = bedroom_preferences.get("bedroom_configuration")
+    has_textual_bedroom_configuration = (
+        isinstance(bedroom_configuration, str)
+        and bool(bedroom_configuration.strip())
+        and not any(character.isdigit() for character in bedroom_configuration)
+    )
     if (
         bedroom_required
         and requirement.bedrooms_min is None
         and requirement.bedrooms_max is None
-        and not any(
-            key in bedroom_preferences
-            for key in ("bedroom_configuration", "bedrooms", "bhk", "rooms")
-        )
+        and not has_textual_bedroom_configuration
     ):
         missing.append("bedroom configuration")
     if requirement.budget_min is None and requirement.budget_max is None:
@@ -80,11 +120,96 @@ def _requirement_missing_core_fields(requirement: PropertyRequirement) -> list[s
     return missing
 
 
+def _seller_closing_response(
+    inbound: str, previous_question: str, missing: list[str]
+) -> tuple[str, bool] | None:
+    """Handle a seller's next-step question or answer to an amenities question."""
+    text = inbound.strip().casefold()
+    if re.search(
+        r"\b(?:stop|unsubscribe|cancel|quit|human|agent|person|call me|no more|"
+        r"nothing else|that is all|that's all|i(?:'m| am) done)\b", text
+    ):
+        return None
+    next_steps = bool(re.fullmatch(
+        r"(?:what(?:'s| is| will be| are)? (?:the )?(?:next step|next steps|next)|what happens next)\s*[?.!]*",
+        text,
+    ))
+    amenities_answer = (
+        "?" not in inbound
+        and "?" in previous_question
+        and bool(re.search(r"\b(?:amenities|amenity|features|practical preferences)\b", previous_question, re.I))
+    )
+    if not next_steps and not amenities_answer:
+        return None
+    questions = {
+        "location": "Where is the property located?",
+        "property type": "What type of property are you selling?",
+        "asking price": "What asking price are you hoping for?",
+        "timing": "When are you hoping to sell?",
+        "ownership or authorization": "Are you the owner or an authorized representative?",
+    }
+    if missing:
+        intro = (
+            "I’ve recorded what you’ve shared. I haven’t scheduled a viewing or follow-up. "
+            if next_steps else "Thanks for sharing those details. "
+        )
+        return intro + questions[missing[0]], False
+    if next_steps:
+        return (
+            "I’ve recorded the sale details. I haven’t scheduled a viewing or follow-up. "
+            "If you’d like to discuss next steps with a team member, please let me know.",
+            True,
+        )
+    return (
+        "Thank you, I’ve recorded the sale details you shared. "
+        "If you’d like to discuss next steps with a team member, please let me know.",
+        True,
+    )
+
+
+def _buyer_targeted_followup(
+    response: str | None, inbound: str, missing: list[str], *, close: bool
+) -> str | None:
+    """Replace a generic buyer follow-up only when core details are still missing."""
+    if not response or close:
+        return response
+    text = response.casefold().strip()
+    generic = re.search(r"\bwhat else (?:would you like (?:me )?to know|can you (?:tell|share)|should i know)\b", text)
+    if not generic or text.count("?") > 1:
+        return response
+    customer = inbound.casefold().strip()
+    vague_question = re.fullmatch(r"what else (?:is possible|can (?:i|you) (?:share|tell you))\s*[?.!]*", customer)
+    if "?" in inbound and not vague_question:
+        return response
+    if re.search(r"\b(?:stop|unsubscribe|quit|cancel|no more|that's all|that is all|nothing else|speak to|talk to)\b", customer):
+        return response
+    if "budget" in missing:
+        return "Thanks for sharing those details. What is your approximate budget for the purchase?"
+    if "timing" in missing:
+        return "When are you hoping to buy or move into your new home?"
+    return response
+
+
+def _explicit_currency(text: str) -> str | None:
+    """Find an unambiguous currency, respecting explicit corrections."""
+    matches = list(re.finditer(r"\b(?:USD|AED|INR|EUR|GBP|CAD|AUD)\b", text, re.I))
+    if matches:
+        accepted = [m.group().upper() for m in matches if not re.search(
+            r"\b(?:not|no|isn't|isnt)\s*$", text[max(0, m.start() - 16):m.start()], re.I
+        )]
+        return accepted[-1] if accepted and len(set(accepted)) == 1 else None
+    for symbol, code in (("US$", "USD"), ("C$", "CAD"), ("A$", "AUD"), ("₹", "INR"), ("€", "EUR"), ("£", "GBP")):
+        if symbol.casefold() in text.casefold():
+            return code
+    return None
+
+
 def _extract_explicit_budget(text: str) -> dict[str, str]:
     """Parse a clear numeric budget from common customer wording."""
     marker = re.search(r"\b(?:budget|price range|spend)\b", text, re.IGNORECASE)
     segment = text[marker.end() :] if marker else text
     segment = re.split(r"[;\n!?]|(?<!\d)\.(?!\d)", segment, maxsplit=1)[0]
+    explicit_currency = _explicit_currency(segment)
     number = r"\d[\d,]*(?:\.\d+)?"
     unit = r"crores?|cr|lakhs?|lacs?|lac|l|millions?|mn|m|thousands?|k"
     range_match = re.search(
@@ -97,9 +222,7 @@ def _extract_explicit_budget(text: str) -> dict[str, str]:
             range_match.group(3).replace(",", "")
         )
         suffix = (range_match.group(4) or range_match.group(2) or "").casefold()
-        if not suffix and not re.search(
-            r"(?:₹|\b(?:INR|USD|EUR|GBP|AED|CAD|AUD)\b)", segment, re.IGNORECASE
-        ):
+        if not suffix and not (explicit_currency or "$" in segment):
             return {}
         multiplier = (
             Decimal(100_000)
@@ -108,19 +231,14 @@ def _extract_explicit_budget(text: str) -> dict[str, str]:
             if suffix.startswith(("crore", "cr"))
             else Decimal(1_000_000)
             if suffix.startswith(("million", "mn")) or suffix == "m"
-            else Decimal(1_000)
+            else Decimal(1_000) if suffix else Decimal(1)
         )
         result = {
             "budget_min": str(low * multiplier),
             "budget_max": str(high * multiplier),
         }
-        currency_match = re.search(
-            r"\b(INR|USD|EUR|GBP|AED|CAD|AUD)\b", segment, re.IGNORECASE
-        )
-        if currency_match:
-            result["currency"] = currency_match.group(1).upper()
-        elif "₹" in segment:
-            result["currency"] = "INR"
+        if explicit_currency:
+            result["currency"] = explicit_currency
         return result
     amount_match = re.search(rf"({number})\s*({unit})\b", segment, re.IGNORECASE)
     if amount_match:
@@ -136,25 +254,123 @@ def _extract_explicit_budget(text: str) -> dict[str, str]:
             else Decimal(1_000)
         )
         result = {"budget_max": str(amount * multiplier)}
-        currency_match = re.search(
-            r"\b(INR|USD|EUR|GBP|AED|CAD|AUD)\b", segment, re.IGNORECASE
-        )
-        if currency_match:
-            result["currency"] = currency_match.group(1).upper()
+        if explicit_currency:
+            result["currency"] = explicit_currency
         return result
     # A plain number is safe only when the customer also gave an explicit currency.
-    if re.search(r"(?:₹|\b(?:INR|USD|EUR|GBP|AED|CAD|AUD)\b)", segment, re.IGNORECASE):
+    if explicit_currency or "$" in segment:
         amount_match = re.search(number, segment)
         if amount_match:
             amount = Decimal(amount_match.group().replace(",", ""))
-            currency_match = re.search(
-                r"\b(INR|USD|EUR|GBP|AED|CAD|AUD)\b", segment, re.IGNORECASE
-            )
             result = {"budget_max": str(amount)}
-            if currency_match:
-                result["currency"] = currency_match.group(1).upper()
+            if explicit_currency:
+                result["currency"] = explicit_currency
             return result
     return {}
+
+
+def _is_location_question(text: str) -> bool:
+    return bool(re.match(
+        r"^(?:what|which|where|how|can you|could you|would you|do you|are there)\b",
+        text.strip().casefold(),
+    ))
+
+
+def _location_answer_parts(text: str) -> list[str]:
+    """Parse simple location alternatives, omitting explicitly rejected clauses."""
+    parts: list[str] = []
+    for sentence in re.split(r"[.!?;]+", text):
+        for part in re.split(r"\s+(?:or|and)\s+|,\s*", sentence, flags=re.I):
+            part = part.strip(" ,.")
+            if re.search(r"\b(?:out of (?:my |our )?budget|too expensive|cannot afford|can't afford|not interested|exclude|avoid)\b", part, re.I):
+                continue
+            part = re.sub(r"\s+(?:may\s*be|maybe|perhaps|will be good|would be good)$", "", part, flags=re.I).strip()
+            if part:
+                parts.append(part)
+    return parts
+
+
+_CANONICAL_PROPERTY_TYPES = (
+    ("apartment", "apartment"),
+    ("flat", "apartment"),
+    ("villa", "villa"),
+    ("townhouse", "townhouse"),
+    ("penthouse", "penthouse"),
+    ("duplex", "duplex"),
+    ("plot", "plot"),
+    ("land", "land"),
+    ("office", "office"),
+    ("retail", "retail"),
+    ("warehouse", "warehouse"),
+    ("godown", "warehouse"),
+)
+
+
+def _explicit_property_type(text: str) -> str | None:
+    """Return a stated property type, never a question about property types."""
+    normalized = text.strip().casefold()
+    if not normalized or re.match(r"^(?:what|which|where|how|can|could|would|do|are)\b", normalized):
+        return None
+    for phrase, canonical in _CANONICAL_PROPERTY_TYPES:
+        if re.search(rf"\b{re.escape(phrase)}\b", normalized):
+            return canonical
+    return None
+
+
+def _explicit_bedroom_range(text: str) -> tuple[int, int] | None:
+    """Extract a customer-stated bedroom configuration including bare `4-5`."""
+    normalized = text.casefold().strip()
+    match = re.search(
+        r"\b(?P<low>\d{1,2})\s*(?:-|–|—|to)\s*(?P<high>\d{1,2})\s*(?:bhk|bed(?:room)?s?)?\b",
+        normalized,
+    )
+    if match:
+        low, high = int(match.group("low")), int(match.group("high"))
+        return (low, high) if 0 <= low <= high <= 100 else None
+    match = re.search(r"\b(?P<count>\d{1,2})\s*(?:bhk|bed(?:room)?s?)\b", normalized)
+    if match:
+        count = int(match.group("count"))
+        return (count, count) if 0 <= count <= 100 else None
+    return None
+
+
+def _explicit_requirement_facts(text: str) -> list[tuple[str, Any]]:
+    """Deterministic intake facts that are safe to take from the customer's words."""
+    facts: list[tuple[str, Any]] = []
+    property_type = _explicit_property_type(text)
+    if property_type:
+        facts.append(("property_type", property_type))
+    bedrooms = _explicit_bedroom_range(text)
+    if bedrooms:
+        facts.extend((("bedrooms_min", bedrooms[0]), ("bedrooms_max", bedrooms[1])))
+    if re.search(r"\b(?:car\s*park(?:ing)?|parking)\b", text, re.IGNORECASE):
+        facts.append(("preferences", {"parking": "required"}))
+    size = _extract_property_size(text)
+    if size:
+        facts.extend(size.items())
+    return facts
+
+
+def _extract_property_size(text: str) -> dict[str, Any]:
+    amount = r"\d[\d,]*(?:\.\d+)?"
+    match = re.search(
+        rf"\b(?P<low>{amount})(?:\s*(?:-|–|—|to)\s*(?P<high>{amount}))?\s*"
+        r"(?P<unit>sq\.?\s*ft\.?|square\s+(?:feet|foot)|sq\.?\s*m\.?|square\s+met(?:er|re)s?)\b",
+        text, re.IGNORECASE,
+    )
+    if not match:
+        return {}
+    low = Decimal(match.group("low").replace(",", ""))
+    high = Decimal((match.group("high") or match.group("low")).replace(",", ""))
+    if low > high:
+        return {}
+    unit = re.sub(r"[.\s]", "", match.group("unit").casefold())
+    result: dict[str, Any] = {"size_min": str(low), "size_max": str(high),
+                              "size_unit": "sq m" if unit.startswith(("sqm", "squaremet")) else "sq ft"}
+    area_type = re.search(r"\b(built[ -]?up|plot)\s+area\b", text, re.IGNORECASE)
+    if area_type:
+        result["preferences"] = {"size_area_type": "plot area" if area_type.group(1).casefold() == "plot" else "built-up area"}
+    return result
 
 
 def _transcript_requirement_facts(
@@ -210,7 +426,7 @@ def _transcript_requirement_facts(
                 for field in ("budget_min", "budget_max", "currency"):
                     if field in budget:
                         add(field, budget[field])
-                if "currency" not in budget and (
+                if "currency" not in budget and "$" not in text and (
                     "budget_min" in budget or "budget_max" in budget
                 ):
                     inferred = _infer_location_currency(locations)
@@ -219,6 +435,13 @@ def _transcript_requirement_facts(
             continue
 
         if any(term in prompt for term in ("size", "square feet", "square foot", "acreage", "area range")):
+            if not portfolio:
+                size_facts = _extract_property_size(text)
+                for field, value in size_facts.items():
+                    add(field, value)
+                if not size_facts and re.search(r"\b(?:flexible|no preference|any size)\b", text, re.I):
+                    add("preferences", {"size_preference": "flexible"})
+                continue
             size = re.search(
                 r"(?P<amount>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>sq\.?\s*ft\.?|square\s+feet|square\s+foot|sq\.?\s*m|square\s+met(?:er|re)s?|acres?|hectares?)\b",
                 text,
@@ -241,13 +464,23 @@ def _transcript_requirement_facts(
                     add("size_unit", normalized_unit)
             continue
 
-        if any(term in prompt for term in ("area or neighbourhood", "area or neighborhood", "preferred area", "which area", "location")):
+        if any(term in prompt for term in (
+            "area or neighbourhood", "area or neighborhood", "preferred area", "which area",
+            "which neighborhood", "which neighbourhood", "which areas", "areas or communities",
+            "neighborhoods or areas", "neighbourhoods or areas", "location",
+        )) or re.search(r"\bwhich\b[^?]{0,40}\barea\b", prompt):
+            if _is_location_question(text):
+                continue
             if portfolio:
                 add("location", text.removeprefix("For ").strip())
             else:
                 location = text.removeprefix("For ").strip()
-                locations.append(location)
-                add("locations", [location])
+                location = re.sub(r"\s+(?:will|would) be (?:good|fine|great|suitable)[.!]*$", "", location, flags=re.I)
+                parts = _location_answer_parts(location)
+                if not parts:
+                    continue
+                locations.extend(parts)
+                add("locations", parts)
             continue
 
         if any(term in prompt for term in ("own use", "investment, or another purpose", "primary objective", "what is the purpose", "own business use", "purpose for")):
@@ -257,8 +490,19 @@ def _transcript_requirement_facts(
                 add("purpose", text, kind="requirement")
             continue
 
-        if any(term in prompt for term in ("type of property", "type of commercial space", "what kind of property", "which property type")):
-            add("property_type", text.removeprefix("For ").strip())
+        if any(term in prompt for term in ("type of property", "type of commercial space", "what kind of property", "property type")):
+            # A customer can ask what types exist while still giving a bedroom
+            # count.  Save the count, but do not mistake the question itself for
+            # their preferred type.
+            property_type = _explicit_property_type(text)
+            if property_type:
+                add("property_type", property_type)
+            bedrooms = _explicit_bedroom_range(text)
+            if bedrooms and not portfolio:
+                add("bedrooms_min", bedrooms[0])
+                add("bedrooms_max", bedrooms[1])
+            if not portfolio and re.search(r"\b(?:car\s*park(?:ing)?|parking)\b", text, re.IGNORECASE):
+                add("preferences", {"parking": "required"})
             continue
 
         if any(term in prompt for term in ("amenit", "preference", "priorit", "what else would you like me to know")):
@@ -326,6 +570,19 @@ def _is_unverified_claim_request(text: str) -> bool:
         "roi", "return on investment", "investment return", "profit",
     )
     return any(marker in normalized for marker in markers)
+
+
+def _is_property_options_question(text: str) -> bool:
+    normalized = text.casefold()
+    return bool(
+        re.search(r"\bwhat\b.{0,60}\boptions?\b", normalized)
+        or re.search(
+            r"\bwhat\b.{0,60}\b(?:areas?|locations?)\b.{0,40}\bavailable\b",
+            normalized,
+        )
+        or re.search(r"\bwhere\b.{0,30}\binvest\b", normalized)
+        or re.search(r"\bnot sure where to invest\b", normalized)
+    )
 
 
 class ConversationWorker:
@@ -428,6 +685,14 @@ class ConversationWorker:
             logger.info("conversation_processing_skipped event_id=%s reason=rollout_off", event_id)
             self._finish_without_model(event_id, "cancelled", "rollout_off")
             return True
+        memory_summary = self._refresh_conversation_memory(conversation.id, transcript)
+        if memory_summary:
+            known_context = [
+                item for item in known_context if item.get("kind") != "conversation_memory"
+            ]
+            known_context.append(
+                {"kind": "conversation_memory", "summary": memory_summary}
+            )
         try:
             skills = load_skills(self.skill_directory)
             inbound_text = (message.body_text or "").strip()
@@ -477,7 +742,9 @@ class ConversationWorker:
                     skill = skills["buyer"]
                 elif active_transaction == "sell":
                     skill = skills["seller"]
-            if skill.header.key == "unknown" and contextual_reply:
+            if skill.header.key == "unknown" and (
+                contextual_reply or _is_property_options_question(inbound_text)
+            ) and not _is_unverified_claim_request(inbound_text):
                 for turn in reversed(transcript[:-1]):
                     if turn.get("role") != "user":
                         continue
@@ -525,9 +792,7 @@ class ConversationWorker:
             ):
                 decision = AssistantDecision(
                     decision="answer",
-                    response_text=(
-                        "Thanks! Our team will connect with you shortly to discuss the next steps."
-                    ),
+                    response_text="Thanks! Please message us if you would like to discuss the next steps.",
                     intent=active_transaction
                     or {"buyer": "buy", "seller": "sell", "portfolio": "portfolio"}.get(
                         skill.header.intent, "general"
@@ -567,6 +832,26 @@ class ConversationWorker:
                     )
                     if decision.intent != preferred_intent:
                         decision = decision.model_copy(update={"intent": preferred_intent})
+                if (
+                    skill.header.intent == "buyer"
+                    and decision.decision == "answer"
+                    and _is_property_options_question(inbound_text)
+                ):
+                    decision = decision.model_copy(
+                        update={
+                            "response_text": (
+                                "I can’t verify live property availability or recommend where "
+                                "to invest from this chat. I can help narrow the property search, "
+                                "though. Would you like to start with apartments, villas, or "
+                                "another property type?"
+                            ),
+                            "close_conversation": False,
+                        }
+                    )
+                    logger.info(
+                        "conversation_property_options_response_guarded event_id=%s",
+                        event_id,
+                    )
             elapsed_ms = int((datetime.now(UTC) - started_at).total_seconds() * 1000)
             logger.info(
                 "conversation_model_completed event_id=%s skill=%s decision=%s "
@@ -754,6 +1039,8 @@ class ConversationWorker:
                 }
                 for fact in facts
             ]
+            if contact.display_name:
+                known_context.append({"kind": "contact", "display_name": contact.display_name})
             active_requirement = session.scalar(
                 select(PropertyRequirement)
                 .where(
@@ -794,8 +1081,6 @@ class ConversationWorker:
                     "match_readiness": active_requirement.match_readiness,
                 }
                 missing_core = _requirement_missing_core_fields(active_requirement)
-                if active_requirement.match_readiness == "ready":
-                    missing_core = []
                 requirement_context["missing_core_fields"] = missing_core
                 requirement_context["intake_complete"] = not missing_core
                 known_context.append(requirement_context)
@@ -830,6 +1115,11 @@ class ConversationWorker:
             known_context.extend(
                 {"kind": "private_admin_note", "text": note.note_text} for note in private_notes
             )
+            memory = session.get(ConversationMemory, conversation.id)
+            if memory is not None and memory.summary.strip():
+                known_context.append(
+                    {"kind": "conversation_memory", "summary": memory.summary}
+                )
             session.add(
                 AuditEvent(
                     actor_type="system",
@@ -858,6 +1148,147 @@ class ConversationWorker:
                 known_context,
                 known_fact_ids,
             )
+
+    def _refresh_conversation_memory(
+        self, conversation_id: uuid.UUID, recent_transcript: list[dict[str, str]]
+    ) -> str | None:
+        summarize = getattr(self.llm, "summarize_memory", None)
+        if not callable(summarize) or not recent_transcript:
+            return None
+        try:
+            cutoff_id = uuid.UUID(str(recent_transcript[0]["message_id"]))
+        except (KeyError, TypeError, ValueError):
+            logger.warning(
+                "conversation_memory_refresh_skipped conversation_id=%s reason=missing_cutoff",
+                conversation_id,
+            )
+            return None
+
+        for _ in range(_MEMORY_BATCHES_PER_EVENT):
+            with self.session_factory() as session:
+                conversation = session.get(Conversation, conversation_id)
+                cutoff = session.get(Message, cutoff_id)
+                if conversation is None or cutoff is None:
+                    return None
+                conversation_version = conversation.version
+                memory = session.get(ConversationMemory, conversation_id)
+                prior_summary = memory.summary if memory is not None else ""
+                cursor_at = memory.summarized_through_at if memory is not None else None
+                cursor_id = (
+                    memory.summarized_through_message_id if memory is not None else None
+                )
+                pending_conditions = [
+                    Message.conversation_id == conversation_id,
+                    or_(
+                        Message.created_at < cutoff.created_at,
+                        (Message.created_at == cutoff.created_at) & (Message.id < cutoff.id),
+                    ),
+                ]
+                if cursor_at is not None:
+                    pending_conditions.append(
+                        or_(
+                            Message.created_at > cursor_at,
+                            (Message.created_at == cursor_at)
+                            & (Message.id > cursor_id),
+                        )
+                    )
+                pending = list(
+                    session.scalars(
+                        select(Message)
+                        .where(*pending_conditions)
+                        .order_by(Message.created_at, Message.id)
+                        .limit(_MEMORY_BATCH_MAX_MESSAGES)
+                    )
+                )
+                batch: list[dict[str, str]] = []
+                batch_characters = 0
+                for item in pending:
+                    text = item.body_text or f"[{item.message_type} message]"
+                    if batch and batch_characters + len(text) > _MEMORY_BATCH_MAX_CHARACTERS:
+                        break
+                    batch.append(
+                        {
+                            "role": "assistant" if item.direction == "outbound" else "user",
+                            "text": text,
+                            "message_id": str(item.id),
+                        }
+                    )
+                    batch_characters += len(text)
+                    if batch_characters >= _MEMORY_BATCH_MAX_CHARACTERS:
+                        break
+                if not batch:
+                    return prior_summary or None
+                last_batch_message_id = uuid.UUID(batch[-1]["message_id"])
+                last_batch_message_at = session.get(
+                    Message, last_batch_message_id
+                ).created_at
+
+            try:
+                next_summary = summarize(prior_summary, batch)
+            except Exception:
+                logger.exception(
+                    "conversation_memory_summary_failed conversation_id=%s "
+                    "batch_messages=%s",
+                    conversation_id,
+                    len(batch),
+                )
+                return prior_summary or None
+            if not isinstance(next_summary, str) or not next_summary.strip():
+                logger.warning(
+                    "conversation_memory_summary_empty conversation_id=%s",
+                    conversation_id,
+                )
+                return prior_summary or None
+            next_summary = next_summary.strip()[-_MEMORY_SUMMARY_MAX_CHARACTERS:]
+
+            with self.session_factory.begin() as session:
+                current_conversation = session.scalar(
+                    select(Conversation)
+                    .where(Conversation.id == conversation_id)
+                    .with_for_update()
+                )
+                if (
+                    current_conversation is None
+                    or current_conversation.version != conversation_version
+                ):
+                    logger.info(
+                        "conversation_memory_summary_discarded conversation_id=%s "
+                        "reason=conversation_changed",
+                        conversation_id,
+                    )
+                    return None
+                memory = session.scalar(
+                    select(ConversationMemory)
+                    .where(ConversationMemory.conversation_id == conversation_id)
+                    .with_for_update()
+                )
+                current_cursor = (
+                    (memory.summarized_through_at, memory.summarized_through_message_id)
+                    if memory is not None
+                    else (None, None)
+                )
+                if current_cursor != (cursor_at, cursor_id):
+                    logger.info(
+                        "conversation_memory_summary_discarded conversation_id=%s "
+                        "reason=cursor_advanced",
+                        conversation_id,
+                    )
+                    return memory.summary if memory and memory.summary.strip() else None
+                if memory is None:
+                    memory = ConversationMemory(conversation_id=conversation_id)
+                    session.add(memory)
+                memory.summary = next_summary
+                memory.summarized_through_at = last_batch_message_at
+                memory.summarized_through_message_id = last_batch_message_id
+                logger.info(
+                    "conversation_memory_summary_updated conversation_id=%s "
+                    "batch_messages=%s summary_characters=%s through_message_id=%s",
+                    conversation_id,
+                    len(batch),
+                    len(next_summary),
+                    last_batch_message_id,
+                )
+        return next_summary
 
     def _persist_decision(
         self,
@@ -906,6 +1337,41 @@ class ConversationWorker:
                     event.status,
                 )
                 return
+            candidate_name = (decision.customer_name or "").strip()
+            source_message_id = decision.customer_name_source_message_id
+            source_quote = decision.customer_name_original_text
+            source_turn = next(
+                (
+                    turn
+                    for turn in transcript
+                    if turn.get("role") == "user"
+                    and turn.get("message_id") == source_message_id
+                ),
+                None,
+            )
+            source_text = source_turn.get("text", "") if source_turn else ""
+            evidence_valid = bool(
+                candidate_name
+                and source_quote
+                and source_quote in source_text
+                and candidate_name.casefold() in source_quote.casefold()
+            )
+            existing_name = locked_contact.display_name or ""
+            cleaned_existing_name = clean_stored_customer_name(existing_name)
+            existing_is_placeholder = (
+                " ".join(existing_name.casefold().split()) == "whatsapp contact"
+            )
+            if evidence_valid and (
+                not existing_name
+                or existing_is_placeholder
+                or cleaned_existing_name != existing_name
+            ):
+                locked_contact.display_name = candidate_name
+                logger.info(
+                    "conversation_customer_name_saved contact_id=%s source_message_id=%s",
+                    locked_contact.id,
+                    source_message_id,
+                )
             if decision.intent in {"buy", "rent", "sell", "portfolio", "general", "mixed"}:
                 locked_conversation.active_intent = decision.intent
             active_handover = session.scalar(
@@ -963,8 +1429,8 @@ class ConversationWorker:
                 message,
                 decision,
                 now,
-                transcript=transcript,
                 skill_key=skill_key,
+                transcript=transcript,
             )
             active_requirement = session.scalar(
                 select(PropertyRequirement)
@@ -986,8 +1452,17 @@ class ConversationWorker:
                 if active_requirement is not None
                 else []
             )
-            if active_requirement is not None and not missing_core_fields:
-                active_requirement.match_readiness = "ready"
+            if active_requirement is not None and active_requirement.match_readiness != "needs_review":
+                active_requirement.match_readiness = (
+                    "ready" if not missing_core_fields else "incomplete"
+                )
+                logger.info(
+                    "conversation_requirement_readiness_updated requirement_id=%s status=%s "
+                    "missing_fields=%s",
+                    active_requirement.id,
+                    active_requirement.match_readiness,
+                    missing_core_fields,
+                )
             if (
                 decision.decision == "handover"
                 or locked_contact.consent_status == "opted_out"
@@ -1066,6 +1541,43 @@ class ConversationWorker:
                     decision.confidence,
                 )
             else:
+                response_text = decision.response_text
+                close_requested = bool(decision.close_conversation)
+                if skill_key == "seller" and active_requirement is not None and decision.decision == "answer":
+                    previous_question = next(
+                        (turn.get("text", "") for turn in reversed(transcript[:-1])
+                         if turn.get("role") == "assistant"),
+                        "",
+                    )
+                    seller_result = _seller_closing_response(
+                        message.body_text or "", previous_question, missing_core_fields
+                    )
+                    if seller_result is not None:
+                        response_text, close_requested = seller_result
+                if skill_key == "buyer" and decision.decision == "answer":
+                    response_text = _buyer_targeted_followup(
+                        response_text, message.body_text or "", missing_core_fields,
+                        close=close_requested,
+                    )
+                    customer_text = message.body_text or ""
+                    if "$" in customer_text and _explicit_currency(customer_text) is None and _extract_explicit_budget(customer_text):
+                        response_text = "Thanks, I’ve noted the amount. Is that in US dollars, or another dollar currency?"
+                        close_requested = False
+                    elif _explicit_currency(customer_text) and response_text:
+                        stated_currency = _explicit_currency(customer_text)
+                        mentioned = re.findall(r"\b(?:USD|AED|INR|EUR|GBP|CAD|AUD)\b", response_text, re.I)
+                        if any(code.upper() != stated_currency for code in mentioned):
+                            response_text = f"Thanks, I’ve noted the budget currency as {stated_currency}. What would you like to share next?"
+                            close_requested = False
+                    if (close_requested and response_text and re.search(
+                        r"\b(?:will|i['’]ll|we['’]ll)\s+"
+                        r"(?:get back|follow up|contact|call|reach out)",
+                        response_text, re.I,
+                    )):
+                        response_text = (
+                            "Thanks, I’ve recorded the details you shared. "
+                            "If you’d like to discuss next steps with a team member, please let me know."
+                        )
                 eligible = mode in {"active", "canary"}
                 if mode == "canary":
                     allow = session.scalar(
@@ -1080,7 +1592,7 @@ class ConversationWorker:
                     eligible = allow is not None
                 if eligible and locked_conversation.state == "active_agent":
                     close_after_send = bool(
-                        decision.close_conversation
+                        close_requested
                         and decision.decision == "answer"
                         and locked_contact.consent_status != "opted_out"
                         and not fact_conflict
@@ -1094,7 +1606,7 @@ class ConversationWorker:
                             "Hi, I’m Varun. I help with property enquiries. Are you looking to "
                             "buy, rent, invest, sell, or discuss a property you own?"
                             if interactive_payload
-                            else decision.response_text
+                            else response_text
                         ),
                         idempotency_key=f"agent:{run.id}",
                         skill_key=skill_key,
@@ -1125,7 +1637,7 @@ class ConversationWorker:
                     session.add(
                         AgentRunDraft(
                             agent_run_id=run.id,
-                            draft_text=decision.response_text
+                            draft_text=response_text
                             or "This message needs a human review.",
                             status="pending_admin",
                             expires_at=now + timedelta(hours=24),
@@ -1163,15 +1675,24 @@ class ConversationWorker:
         decision: object,
         now: datetime,
         *,
+        skill_key: str,
         transcript: list[dict[str, str]] | None = None,
-        skill_key: str | None = None,
     ) -> bool:
-        from app.integrations.bedrock.provider import AssistantDecision, ProposedFact
+        from app.integrations.bedrock.provider import AssistantDecision
 
         if not isinstance(decision, AssistantDecision):
             return False
         explicit_budget = _extract_explicit_budget(message.body_text or "")
+        raw_currency = _explicit_currency(message.body_text or "")
+        if raw_currency and re.search(r"\b(?:not|instead|currency|rather|correct|correction)\b", message.body_text or "", re.I):
+            explicit_budget["currency"] = raw_currency
+        ambiguous_dollar = "$" in (message.body_text or "") and raw_currency is None
+        explicit_requirement_facts = _explicit_requirement_facts(message.body_text or "")
         proposed_facts = list(decision.proposed_facts)
+        if ambiguous_dollar:
+            proposed_facts = [fact for fact in proposed_facts if not (
+                fact.entity_type == "requirement" and fact.field_key == "currency"
+            )]
         if explicit_budget:
             # Prefer the direct amount parsed from the customer's own wording
             # over a less precise model extraction for this same message.
@@ -1192,6 +1713,32 @@ class ConversationWorker:
                     confidence=0.99,
                 )
                 for field_key, value in explicit_budget.items()
+            )
+        if explicit_requirement_facts:
+            explicit_fields = {
+                field_key
+                for field_key, _ in explicit_requirement_facts
+                if field_key != "preferences"
+            }
+            # Customer wording is more reliable than a model guess for these
+            # closed intake fields (especially short answers such as "4-5").
+            proposed_facts = [
+                fact
+                for fact in proposed_facts
+                if not (
+                    fact.entity_type == "requirement"
+                    and fact.field_key in explicit_fields
+                )
+            ]
+            proposed_facts.extend(
+                ProposedFact(
+                    entity_type="requirement",
+                    field_key=field_key,
+                    value=value,
+                    original_text=message.body_text or "",
+                    confidence=0.99,
+                )
+                for field_key, value in explicit_requirement_facts
             )
         proposed_with_sources: list[tuple[ProposedFact, uuid.UUID]] = [
             (fact, message.id) for fact in proposed_facts
@@ -1220,6 +1767,16 @@ class ConversationWorker:
                     "conversation_transcript_fact_skipped field=%s reason=invalid_extracted_value",
                     field_key,
                 )
+        # Keep replayed location answers in transcript order. The source-message
+        # guard below protects every field from stale replayed answers.
+        transcript_order = {
+            turn.get("message_id"): index for index, turn in enumerate(transcript or [])
+            if turn.get("message_id")
+        }
+        location_facts = [item for item in proposed_with_sources if item[0].field_key == "locations"]
+        proposed_with_sources = [item for item in proposed_with_sources if item[0].field_key != "locations"]
+        location_facts.sort(key=lambda item: transcript_order.get(str(item[1]), len(transcript_order)))
+        proposed_with_sources.extend(location_facts)
         if recovered_facts:
             logger.info(
                 "conversation_transcript_facts_recovered conversation_id=%s count=%s "
@@ -1284,18 +1841,28 @@ class ConversationWorker:
             "timing_text": 512,
         }
         conflict = False
+        persisted_fact_count = 0
+        pending_facts: dict[tuple[str, uuid.UUID, str], ContextFact] = {}
+        logger.info(
+            "conversation_structured_facts_received conversation_id=%s message_id=%s count=%s",
+            conversation.id,
+            message.id,
+            len(proposed_facts),
+        )
         for proposed, source_message_id in proposed_with_sources:
             if (
-                proposed.confidence < 0.75
-                or proposed.field_key not in allowed_fields[proposed.entity_type]
+                proposed.field_key not in allowed_fields[proposed.entity_type]
             ):
                 continue
+            if proposed.field_key in {"locations", "location"}:
+                source_message = session.get(Message, source_message_id)
+                if source_message is not None and _is_location_question(source_message.body_text or ""):
+                    continue
             projection: Any
             if proposed.entity_type == "requirement":
                 transaction = (
                     intent_map.get(decision.intent)
                     or active_transaction
-                    or _transcript_transaction_type(transcript or [])
                 )
                 if transaction is None:
                     continue
@@ -1371,6 +1938,13 @@ class ConversationWorker:
                     continue
             if field_key in {"bedrooms_min", "bedrooms_max", "bedrooms"}:
                 if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+                    logger.warning(
+                        "conversation_bedroom_fact_rejected reason=invalid_numeric_value "
+                        "field=%s value=%r source_message_id=%s",
+                        field_key,
+                        value,
+                        source_message_id,
+                    )
                     continue
             if field_key in {"currency", "value_currency"}:
                 if not isinstance(value, str) or len(value) != 3 or not value.isalpha():
@@ -1425,14 +1999,48 @@ class ConversationWorker:
                     continue
             if field_key in {"bedrooms_min", "bedrooms_max"}:
                 other_field = "bedrooms_max" if field_key == "bedrooms_min" else "bedrooms_min"
-                other = getattr(projection, other_field)
+                proposed_other = next(
+                    (
+                        candidate.value
+                        for candidate, candidate_source in proposed_with_sources
+                        if candidate.entity_type == proposed.entity_type
+                        and candidate.field_key == other_field
+                        and candidate_source == source_message_id
+                    ),
+                    None,
+                )
+                other = (
+                    proposed_other
+                    if proposed_other is not None
+                    else getattr(projection, other_field)
+                )
                 if other is not None and (
                     (field_key.endswith("_min") and value > other)
                     or (field_key.endswith("_max") and value < other)
                 ):
                     conflict = True
+                    logger.warning(
+                        "conversation_bedroom_fact_rejected reason=invalid_range "
+                        "field=%s value=%s other_field=%s other_value=%s source_message_id=%s",
+                        field_key,
+                        value,
+                        other_field,
+                        other,
+                        source_message_id,
+                    )
                     continue
-            current = session.scalar(
+            if field_key in {"bedrooms_min", "bedrooms_max"}:
+                logger.info(
+                    "conversation_bedroom_fact_store_attempt requirement_id=%s field=%s "
+                    "value=%s source_message_id=%s confidence=%s original_text=%r",
+                    projection.id,
+                    field_key,
+                    value,
+                    source_message_id,
+                    proposed.confidence,
+                    proposed.original_text,
+                )
+            current_fact_query = (
                 select(ContextFact)
                 .where(
                     ContextFact.entity_type == entity_type,
@@ -1442,11 +2050,51 @@ class ConversationWorker:
                 )
                 .with_for_update()
             )
+            # Paired range updates must reach the database in one flush;
+            # flushing after only the first bound can violate a min <= max
+            # constraint even when the final pair is valid. Keep all fact
+            # lookups in this loop from flushing a partially applied update.
+            with session.no_autoflush:
+                current = session.scalar(current_fact_query)
             fact_value = {
                 "value": str(value) if isinstance(value, Decimal) else value,
                 "original_text": proposed.original_text,
             }
+            pending_key = (entity_type, entity_id, field_key)
+            pending = pending_facts.get(pending_key)
+            if pending is not None:
+                if pending.source_message_id and pending.source_message_id != source_message_id:
+                    prior_source = session.get(Message, pending.source_message_id)
+                    incoming_source = session.get(Message, source_message_id)
+                    if (prior_source is not None and incoming_source is not None
+                            and incoming_source.created_at < prior_source.created_at):
+                        continue
+                pending_value = (
+                    pending.value_json.get("value")
+                    if isinstance(pending.value_json, dict)
+                    else pending.value_json
+                )
+                values_match = (
+                    str(pending_value) == str(value)
+                    if isinstance(value, Decimal)
+                    else pending_value == value
+                )
+                if values_match:
+                    pending.source_message_id = source_message_id
+                    pending.value_json = fact_value
+                    persisted_fact_count += 1
+                    continue
+                # A later fact in this transaction replaces the queued value.
+                # Retire it before queuing the replacement to satisfy the
+                # partial unique index for active entity fields.
+                pending.superseded_at = now
             if current is not None:
+                if current.source_message_id and current.source_message_id != source_message_id:
+                    prior_source = session.get(Message, current.source_message_id)
+                    incoming_source = session.get(Message, source_message_id)
+                    if (prior_source is not None and incoming_source is not None
+                            and incoming_source.created_at < prior_source.created_at):
+                        continue
                 current_value = current.value_json
                 stored_value = (
                     current_value.get("value") if isinstance(current_value, dict) else current_value
@@ -1468,23 +2116,50 @@ class ConversationWorker:
                     if current.source_message_id != source_message_id:
                         current.source_message_id = source_message_id
                         current.value_json = fact_value
+                    if field_key in {"bedrooms_min", "bedrooms_max"}:
+                        logger.info(
+                            "conversation_bedroom_fact_store_result outcome=already_current "
+                            "field=%s value=%s requirement_id=%s",
+                            field_key,
+                            value,
+                            projection.id,
+                        )
+                    persisted_fact_count += 1
                     continue
                 current.superseded_at = now
             if hasattr(projection, field_key):
                 setattr(projection, field_key, value)
-            session.add(
-                ContextFact(
-                    contact_id=contact.id,
-                    entity_type=entity_type,
-                    entity_id=entity_id,
-                    field_key=field_key,
-                    value_json=fact_value,
-                    confidence=Decimal(str(proposed.confidence)),
-                    source_type="agent_extraction",
-                    source_message_id=source_message_id,
-                    valid_from=now,
-                )
+            pending = ContextFact(
+                contact_id=contact.id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                field_key=field_key,
+                value_json=fact_value,
+                confidence=Decimal(str(proposed.confidence)),
+                source_type="agent_extraction",
+                source_message_id=source_message_id,
+                valid_from=now,
             )
+            session.add(pending)
+            pending_facts[pending_key] = pending
+            if field_key in {"bedrooms_min", "bedrooms_max"}:
+                logger.info(
+                    "conversation_bedroom_fact_store_result outcome=queued "
+                    "field=%s value=%s requirement_id=%s",
+                    field_key,
+                    value,
+                    projection.id,
+                )
+            persisted_fact_count += 1
+        logger.info(
+            "conversation_structured_facts_persisted conversation_id=%s message_id=%s "
+            "received=%s source_valid=%s persisted=%s",
+            conversation.id,
+            message.id,
+            len(proposed_facts),
+            len(proposed_with_sources),
+            persisted_fact_count,
+        )
         return conflict
 
     def _finish_without_model(self, event_id: uuid.UUID, status: str, error: str) -> None:
