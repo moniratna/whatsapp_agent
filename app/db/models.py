@@ -92,6 +92,19 @@ class Conversation(TimestampMixin, Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
 
+class ConversationMemory(TimestampMixin, Base):
+    """Rolling LLM summary for older turns in one conversation."""
+
+    __tablename__ = "conversation_memories"
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    summarized_through_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    summarized_through_message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+
+
 class AdminUser(TimestampMixin, Base):
     __tablename__ = "admin_users"
     __table_args__ = (

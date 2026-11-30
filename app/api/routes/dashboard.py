@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import hmac
+import json
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -42,6 +43,30 @@ def dashboard_admin(
 ReadAdmin = Annotated[AdminPrincipal, Depends(dashboard_admin)]
 WriteAdmin = Annotated[AdminPrincipal, Depends(dashboard_admin)]
 ACTIVE_HANDOVERS = ("open", "assigned", "admin_owned")
+
+
+def _location_labels(value: Any) -> list[str]:
+    """Return display labels from both legacy strings and structured location JSON."""
+    if isinstance(value, str):
+        normalized = value.strip()
+        if not normalized:
+            return []
+        try:
+            decoded = json.loads(normalized)
+        except json.JSONDecodeError:
+            return [normalized]
+        if decoded == value:
+            return [normalized]
+        return _location_labels(decoded)
+    if isinstance(value, dict):
+        label = value.get("name") or value.get("location") or value.get("label")
+        # Some older extraction writes wrapped the actual location object as a
+        # JSON string inside the label field. Normalize recursively so that
+        # response fields stay display-ready even for those rows.
+        return _location_labels(label)
+    if isinstance(value, list):
+        return [label for item in value for label in _location_labels(item)]
+    return []
 
 
 def _audit_read(session: Session, principal: AdminPrincipal, action: str, entity_type: str, entity_id: str) -> None:
@@ -105,9 +130,7 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
     )))
     confidence = round(sum(float(f.confidence) for f in facts) / len(facts) * 100) if facts else None
     location_data = (requirement.locations or []) if requirement else []
-    locations = [str(item.get("name") or item.get("location") or item.get("label") or "")
-                 for item in location_data if isinstance(item, dict)]
-    locations = [item for item in locations if item]
+    locations = _location_labels(location_data)
     phone = contact.phone_e164
     name = contact.display_name or phone
     purpose_text = (requirement.purpose or "").casefold() if requirement else ""
@@ -150,7 +173,22 @@ def _customer(session: Session, contact: Contact) -> dict[str, Any]:
             if requirement and requirement.property_type and any(
                 term in requirement.property_type.casefold() for term in ("plot", "land")
             )
-            else (str(requirement.bedrooms_min) if requirement and requirement.bedrooms_min is not None else "Not specified")
+            else (
+                f"{requirement.bedrooms_min}–{requirement.bedrooms_max}"
+                if requirement
+                and requirement.bedrooms_min is not None
+                and requirement.bedrooms_max is not None
+                and requirement.bedrooms_min != requirement.bedrooms_max
+                else (
+                    str(requirement.bedrooms_min)
+                    if requirement and requirement.bedrooms_min is not None
+                    else (
+                        str(requirement.bedrooms_max)
+                        if requirement and requirement.bedrooms_max is not None
+                        else "Not specified"
+                    )
+                )
+            )
         ),
         "purpose": requirement.purpose if requirement and requirement.purpose else "Not specified",
         "timeline": requirement.timing_text if requirement and requirement.timing_text else "Not specified",
@@ -311,7 +349,8 @@ def review_tasks(session: DbSession, principal: ReadAdmin,
                         "assignedTo": assignee.display_name if assignee else None, "createdAt": handover.opened_at.isoformat(),
                         "latestCustomerMessage": last_message.body_text if last_message else None,
                         "requirements": [{"transaction_type": r.transaction_type, "property_type": r.property_type,
-                                          "budget_min": r.budget_min, "budget_max": r.budget_max, "locations": r.locations} for r in requirements]})
+                                          "budget_min": r.budget_min, "budget_max": r.budget_max,
+                                          "locations": _location_labels(r.locations)} for r in requirements]})
     _audit_read(session, principal, "dashboard.review_queue_read", "handover_queue", "active")
     return {"items": results}
 

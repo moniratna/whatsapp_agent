@@ -49,6 +49,7 @@ from app.db.models import (
     AuditEvent,
     ClientContext,
     Contact,
+    ConversationMemory,
     ContextFact,
     Conversation,
     CrmLink,
@@ -630,6 +631,9 @@ def reset_conversation_messages(
     if client_context is not None:
         client_context.purpose_notes = None
         client_context.other_shared_context = {}
+    memory = session.get(ConversationMemory, conversation_id)
+    if memory is not None:
+        session.delete(memory)
 
     conversation.state = "active_agent"
     conversation.active_intent = None
