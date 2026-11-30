@@ -107,6 +107,28 @@ def test_later_phone_keeps_existing_private_contact(db_session_factory: sessionm
         assert session.scalar(select(func.count()).select_from(Contact)) == 1
 
 
+def test_existing_lid_contact_phone_is_upgraded_to_e164(
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    with db_session_factory.begin() as session:
+        contact = Contact(
+            provider_account_id="support",
+            provider_chat_id="123456789@lid",
+            phone_e164="919563815140",
+            consent_status="unknown",
+            retention_state="active",
+        )
+        session.add(contact)
+        session.flush()
+        original_id = contact.id
+    with db_session_factory.begin() as session:
+        updated = _upsert_contact(session, "support", "+919563815140", "123456789@lid")
+        assert updated.id == original_id
+        assert updated.phone_e164 == "+919563815140"
+    with db_session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Contact)) == 1
+
+
 def test_webhook_defers_name_storage_to_llm_decision(
     client: TestClient, db_session_factory: sessionmaker[Session]
 ) -> None:

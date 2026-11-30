@@ -34,6 +34,14 @@ from app.integrations.openwa.schemas import OpenWaEnvelope
 logger = logging.getLogger("whatsapp_assistant.openwa_webhook")
 
 
+def _phone_log_details(phone: str | None) -> tuple[str, int, str]:
+    """Return useful phone diagnostics without exposing the full number."""
+    if not phone:
+        return "missing", 0, "none"
+    digits = phone.lstrip("+")
+    return ("plus_prefixed" if phone.startswith("+") else "digits_only", len(digits), digits[-4:])
+
+
 def _insert_deduplicated(session: Session, values: dict[str, Any]) -> Any:
     bind = session.get_bind()
     statement: Any = (pg_insert if bind.dialect.name == "postgresql" else sqlite_insert)(
@@ -48,17 +56,46 @@ def _insert_deduplicated(session: Session, values: dict[str, Any]) -> Any:
 
 def _upsert_contact(session: Session, provider_id: str, phone: str | None, chat_id: str) -> Contact:
     bind = session.get_bind()
+    input_phone_format, input_phone_length, input_phone_suffix = _phone_log_details(phone)
+    if phone and not phone.startswith("+"):
+        phone = f"+{phone}"
+    normalized_phone_format, normalized_phone_length, normalized_phone_suffix = _phone_log_details(phone)
     if chat_id.endswith("@lid"):
         existing = session.scalar(select(Contact).where(
             Contact.provider_account_id == provider_id, Contact.provider_chat_id == chat_id
         ).with_for_update())
         if existing is not None:
+            stored_phone = existing.phone_e164
+            if stored_phone and not stored_phone.startswith("+"):
+                canonical_stored_phone = f"+{stored_phone}"
+                owner = session.scalar(select(Contact.id).where(
+                    Contact.provider_account_id == provider_id,
+                    Contact.phone_e164 == canonical_stored_phone,
+                ))
+                if owner is None or owner == existing.id:
+                    existing.phone_e164 = canonical_stored_phone
+                else:
+                    logger.warning(
+                        "openwa_contact_phone_prefix_conflict account_id=%s contact_id=%s "
+                        "phone_suffix=%s canonical_owner_exists=true",
+                        provider_id, existing.id, canonical_stored_phone[-4:],
+                    )
             if phone and not existing.phone_e164:
                 owner = session.scalar(select(Contact.id).where(
                     Contact.provider_account_id == provider_id, Contact.phone_e164 == phone
                 ))
                 if owner is None:
                     existing.phone_e164 = phone
+            session.flush()
+            logger.info(
+                "openwa_contact_phone_upsert account_id=%s contact_id=%s match=chat_id "
+                "chat_kind=lid input_phone_format=%s input_phone_length=%s input_phone_suffix=%s "
+                "normalized_phone_format=%s normalized_phone_length=%s normalized_phone_suffix=%s "
+                "stored_phone_format=%s stored_phone_length=%s stored_phone_suffix=%s",
+                provider_id, existing.id, input_phone_format, input_phone_length, input_phone_suffix,
+                normalized_phone_format, normalized_phone_length, normalized_phone_suffix,
+                *_phone_log_details(existing.phone_e164),
+            )
             return existing
     if phone is None:
         statement = (pg_insert if bind.dialect.name == "postgresql" else sqlite_insert)(Contact).values(
@@ -71,6 +108,51 @@ def _upsert_contact(session: Session, provider_id: str, phone: str | None, chat_
         ).with_for_update())
         if contact is None:
             raise RuntimeError("contact_upsert_failed")
+        session.flush()
+        logger.info(
+            "openwa_contact_phone_upsert account_id=%s contact_id=%s match=chat_id "
+            "chat_kind=lid input_phone_format=%s normalized_phone_format=%s stored_phone_format=%s",
+            provider_id, contact.id, input_phone_format, normalized_phone_format,
+            *_phone_log_details(contact.phone_e164)[:1],
+        )
+        return contact
+    # Older rows may have been stored without the E.164 '+' prefix. Match those
+    # before inserting so the same WhatsApp number continues using its contact
+    # and conversation history, then normalize the stored value in place.
+    contact = session.scalar(
+        select(Contact)
+        .where(Contact.provider_account_id == provider_id, Contact.phone_e164 == phone)
+        .with_for_update()
+    )
+    if contact is not None:
+        session.flush()
+        logger.info(
+            "openwa_contact_phone_upsert account_id=%s contact_id=%s match=canonical_phone "
+            "input_phone_format=%s input_phone_length=%s input_phone_suffix=%s "
+            "normalized_phone_format=%s stored_phone_format=%s stored_phone_length=%s stored_phone_suffix=%s",
+            provider_id, contact.id, input_phone_format, input_phone_length, input_phone_suffix,
+            normalized_phone_format, *_phone_log_details(contact.phone_e164),
+        )
+        return contact
+    legacy_phone = phone[1:] if phone.startswith("+") else phone
+    contact = session.scalar(
+        select(Contact)
+        .where(
+            Contact.provider_account_id == provider_id,
+            Contact.phone_e164 == legacy_phone,
+        )
+        .with_for_update()
+    )
+    if contact is not None:
+        contact.phone_e164 = phone
+        session.flush()
+        logger.info(
+            "openwa_contact_phone_upsert account_id=%s contact_id=%s match=legacy_phone_upgraded "
+            "input_phone_format=%s input_phone_length=%s input_phone_suffix=%s "
+            "normalized_phone_format=%s stored_phone_format=%s stored_phone_length=%s stored_phone_suffix=%s",
+            provider_id, contact.id, input_phone_format, input_phone_length, input_phone_suffix,
+            normalized_phone_format, *_phone_log_details(contact.phone_e164),
+        )
         return contact
     statement = (pg_insert if bind.dialect.name == "postgresql" else sqlite_insert)(Contact).values(
         provider_account_id=provider_id,
@@ -89,6 +171,14 @@ def _upsert_contact(session: Session, provider_id: str, phone: str | None, chat_
     )
     if contact is None:
         raise RuntimeError("contact_upsert_failed")
+    session.flush()
+    logger.info(
+        "openwa_contact_phone_upsert account_id=%s contact_id=%s match=new_phone_contact "
+        "input_phone_format=%s input_phone_length=%s input_phone_suffix=%s "
+        "normalized_phone_format=%s stored_phone_format=%s stored_phone_length=%s stored_phone_suffix=%s",
+        provider_id, contact.id, input_phone_format, input_phone_length, input_phone_suffix,
+        normalized_phone_format, *_phone_log_details(contact.phone_e164),
+    )
     return contact
 
 
