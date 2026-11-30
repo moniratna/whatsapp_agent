@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -40,10 +40,7 @@ def _insert_deduplicated(session: Session, values: dict[str, Any]) -> Any:
     ).values(**values)
     statement = statement.on_conflict_do_nothing(
         index_elements=["integration", "external_event_id"],
-        index_where=(
-            (IntegrationEvent.direction == "inbound")
-            & IntegrationEvent.external_event_id.is_not(None)
-        ),
+        index_where=text("direction = 'inbound' AND external_event_id IS NOT NULL"),
     ).returning(IntegrationEvent.id)
     return session.execute(statement).scalar_one_or_none()
 

@@ -128,6 +128,19 @@ def _is_unverified_claim_request(text: str) -> bool:
     return any(marker in normalized for marker in markers)
 
 
+def _is_property_options_question(text: str) -> bool:
+    normalized = text.casefold()
+    return bool(
+        re.search(r"\bwhat\b.{0,60}\boptions?\b", normalized)
+        or re.search(
+            r"\bwhat\b.{0,60}\b(?:areas?|locations?)\b.{0,40}\bavailable\b",
+            normalized,
+        )
+        or re.search(r"\bwhere\b.{0,30}\binvest\b", normalized)
+        or re.search(r"\bnot sure where to invest\b", normalized)
+    )
+
+
 class ConversationWorker:
     def __init__(
         self,
@@ -285,7 +298,9 @@ class ConversationWorker:
                     skill = skills["buyer"]
                 elif active_transaction == "sell":
                     skill = skills["seller"]
-            if skill.header.key == "unknown" and contextual_reply:
+            if skill.header.key == "unknown" and (
+                contextual_reply or _is_property_options_question(inbound_text)
+            ) and not _is_unverified_claim_request(inbound_text):
                 for turn in reversed(transcript[:-1]):
                     if turn.get("role") != "user":
                         continue
@@ -375,6 +390,26 @@ class ConversationWorker:
                     )
                     if decision.intent != preferred_intent:
                         decision = decision.model_copy(update={"intent": preferred_intent})
+                if (
+                    skill.header.intent == "buyer"
+                    and decision.decision == "answer"
+                    and _is_property_options_question(inbound_text)
+                ):
+                    decision = decision.model_copy(
+                        update={
+                            "response_text": (
+                                "I can’t verify live property availability or recommend where "
+                                "to invest from this chat. I can help narrow the property search, "
+                                "though. Would you like to start with apartments, villas, or "
+                                "another property type?"
+                            ),
+                            "close_conversation": False,
+                        }
+                    )
+                    logger.info(
+                        "conversation_property_options_response_guarded event_id=%s",
+                        event_id,
+                    )
             elapsed_ms = int((datetime.now(UTC) - started_at).total_seconds() * 1000)
             logger.info(
                 "conversation_model_completed event_id=%s skill=%s decision=%s "

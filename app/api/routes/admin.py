@@ -8,7 +8,7 @@ from typing import Annotated, Any, cast
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy import and_, delete, exists, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -1321,10 +1321,7 @@ def retry_crm_sync(
         event_id = session.execute(
             statement.on_conflict_do_nothing(
                 index_elements=["integration", "external_event_id"],
-                index_where=(
-                    (IntegrationEvent.direction == "outbound")
-                    & IntegrationEvent.external_event_id.is_not(None)
-                ),
+                index_where=text("direction = 'outbound' AND external_event_id IS NOT NULL"),
             ).returning(IntegrationEvent.id)
         ).scalar_one_or_none()
         if event_id is None:

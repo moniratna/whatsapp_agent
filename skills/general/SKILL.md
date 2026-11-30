@@ -1,6 +1,6 @@
 ---
 key: general
-release: 7
+release: 8
 intent: general
 triggers: [hello, hi, hey, help, what do you do, thank you, rent, renting, tenant, invest, investment]
 required_fields: []
@@ -21,3 +21,11 @@ For a rental enquiry, learn their preferred area, property type/layout, rent ran
 **Trigger:** User replies with "Meaning?" or asks for the meaning of the last agent message that was a generic request for additional information.
 
 **Instruction:** Recognize the user is seeking clarification. Respond by briefly explaining what the previous message meant (e.g., "I was asking if there’s any other information you’d like to share, such as preferences or constraints.") instead of repeating the same generic prompt or sending a handover acknowledgement.
+
+## Reviewed learnings
+
+### Avoid sending generic check‑in or follow‑up prompts when the user has not responded to the previous message; instead wait for a reply or send a brief, non‑repetitive reminder.
+
+**Trigger:** Agent sends a follow‑up message (e.g., a check‑in) after the user has not replied to the prior message
+
+**Instruction:** When there is no user response, do not send another generic prompt. Either wait for the user to reply or send a short reminder that does not repeat the same question or greeting.

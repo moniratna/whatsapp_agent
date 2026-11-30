@@ -1,7 +1,7 @@
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -58,10 +58,7 @@ def enqueue_outbound_message(
     inserted_id = session.execute(
         event_stmt.on_conflict_do_nothing(
             index_elements=["integration", "external_event_id"],
-            index_where=(
-                (IntegrationEvent.direction == "outbound")
-                & IntegrationEvent.external_event_id.is_not(None)
-            ),
+            index_where=text("direction = 'outbound' AND external_event_id IS NOT NULL"),
         ).returning(IntegrationEvent.id)
     ).scalar_one_or_none()
     if inserted_id is None:

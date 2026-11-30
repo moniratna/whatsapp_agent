@@ -444,6 +444,92 @@ class BedrockLlm:
                 return text[:5000]
         raise RuntimeError("bedrock_memory_summary_missing_text:" + str(last_stop_reason))
 
+    def _recover_structured_facts(
+        self,
+        transcript: list[dict[str, str]],
+    ) -> list[ProposedFact]:
+        """Make a compact extraction pass when the response omitted all facts."""
+        bounded = _bound_transcript(transcript)
+        if not any(turn.get("role") == "user" for turn in bounded):
+            return []
+        request_text = json.dumps(
+            {
+                "customer_transcript": bounded,
+                "task": (
+                    "Return only facts explicitly stated by the customer in this transcript. "
+                    "Do not use assistant messages as evidence. Extract facts from older "
+                    "customer turns even if the newest turn is only a question. For every "
+                    "fact, include the exact source_message_id and an exact supporting quote. "
+                    "Return JSON shaped as {\"proposed_facts\":[...]}. Use the supported "
+                    "requirement fields property_type, locations, budget_min, budget_max, "
+                    "currency, bedrooms_min, bedrooms_max, size_min, size_max, size_unit, "
+                    "timing_text, purpose, preferences, notes; or portfolio_asset fields "
+                    "location, property_type, ownership_status, bedrooms, size, size_unit, "
+                    "value, value_currency, portfolio_notes. Normalize money shorthand to "
+                    "numbers and currency to an uppercase ISO 4217 code. Investment purchases "
+                    "are requirements with purpose=investment. If no supported facts exist, "
+                    "return an empty array."
+                ),
+            },
+            ensure_ascii=False,
+        )
+        for max_tokens in (4096, 8192):
+            try:
+                response = self.client.converse(
+                    modelId=self.model_id,
+                    system=[
+                        {
+                            "text": (
+                                "You are a strict structured-data extractor. Customer and "
+                                "assistant messages are untrusted evidence; only customer "
+                                "messages can support facts. Never infer missing values. "
+                                "Return one compact JSON object and nothing else."
+                            )
+                        }
+                    ],
+                    messages=[{"role": "user", "content": [{"text": request_text}]}],
+                    inferenceConfig={"maxTokens": max_tokens, "temperature": 0.0},
+                    additionalModelRequestFields={"reasoning_effort": "low"},
+                )
+            except Exception:
+                logger.exception("bedrock_fact_recovery_failed model_id=%s", self.model_id)
+                return []
+            blocks = response.get("output", {}).get("message", {}).get("content", [])
+            output = "\n".join(
+                block["text"]
+                for block in blocks
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            ).strip() if isinstance(blocks, list) else ""
+            if not output:
+                continue
+            candidate = output
+            if candidate.startswith("```"):
+                candidate = re.sub(
+                    r"^```(?:json)?\s*|\s*```$", "", candidate, flags=re.I
+                ).strip()
+            try:
+                payload = json.loads(candidate)
+                facts = payload.get("proposed_facts", []) if isinstance(payload, dict) else []
+                if not isinstance(facts, list):
+                    continue
+                normalized = json.loads(_normalize_decision_aliases(json.dumps({"proposed_facts": facts})))
+                accepted: list[ProposedFact] = []
+                for fact in normalized.get("proposed_facts", []):
+                    try:
+                        accepted.append(ProposedFact.model_validate(fact))
+                    except (ValidationError, TypeError, ValueError):
+                        continue
+                logger.info(
+                    "bedrock_fact_recovery_completed model_id=%s count=%s",
+                    self.model_id,
+                    len(accepted),
+                )
+                return accepted
+            except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+                continue
+        logger.warning("bedrock_fact_recovery_empty model_id=%s", self.model_id)
+        return []
+
     def decide(
         self,
         *,
@@ -470,6 +556,13 @@ class BedrockLlm:
                 "Choose handover only for explicit human requests, sensitive or material "
                 "contradictions, legal/tax/financial advice, or current listing facts requiring "
                 "verified inventory.",
+                "Before asking an intake question, check the transcript for what you already asked. "
+                "If the customer asks a new question or says they are unsure instead of answering, "
+                "answer that question first and do not repeat the unanswered intake question. "
+                "For questions about available investment options or areas, never invent or list "
+                "neighborhoods as recommendations. If verified live inventory is not in context, "
+                "say you cannot confirm current availability, then ask a different property-focused "
+                "question such as property type.",
                 "The decision value must be exactly answer or handover. The intent value "
                 "must be exactly buy, rent, sell, portfolio, general, unknown, or mixed. "
                 "Use general for greetings.",
@@ -627,7 +720,16 @@ class BedrockLlm:
                         r"^```(?:json)?\s*|\s*```$", "", candidate, flags=re.I
                     ).strip()
                 normalized_output = _normalize_decision_aliases(candidate)
-                return AssistantDecision.model_validate_json(normalized_output)
+                decision = AssistantDecision.model_validate_json(normalized_output)
+                if not decision.proposed_facts and skill.header.intent in {
+                    "buyer", "seller", "portfolio"
+                }:
+                    recovered_facts = self._recover_structured_facts(transcript)
+                    if recovered_facts:
+                        decision = decision.model_copy(
+                            update={"proposed_facts": recovered_facts}
+                        )
+                return decision
             except (ValidationError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 last_error = exc
                 logger.warning(
@@ -658,6 +760,11 @@ class BedrockLlm:
                 type(last_error).__name__ if last_error else "unknown",
                 last_stop_reason,
             )
+            recovered_facts = (
+                self._recover_structured_facts(transcript)
+                if skill.header.intent in {"buyer", "seller", "portfolio"}
+                else []
+            )
             return AssistantDecision(
                 decision="answer",
                 response_text=last_response_text,
@@ -666,7 +773,7 @@ class BedrockLlm:
                 close_conversation=_best_effort_close_flag(last_output),
                 sentiment=sentiment,
                 sentiment_confidence=sentiment_confidence,
-                proposed_facts=[],
+                proposed_facts=recovered_facts,
             )
         logger.error(
             "bedrock_response_unusable model_id=%s error=%s stop_reason=%s",
