@@ -70,6 +70,7 @@ class LearningReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_conversation_type: SourceType
+    reviewer_instructions: str = Field(min_length=1)
     snapshot: dict[str, Any]
     active_skills: dict[str, str]
     existing_learnings: list[ExistingLearning] = Field(max_length=5_000)

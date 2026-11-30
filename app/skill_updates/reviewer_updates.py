@@ -38,7 +38,7 @@ from app.skill_updates.storage import (
     CandidateManifestEntry,
     CandidateStorage,
 )
-from app.skills.loader import ACTIVE_SKILL_MANIFEST, Skill, load_skills, parse_skill_text
+from app.skills.loader import ACTIVE_SKILL_MANIFEST, Skill, load_skill, load_skills, parse_skill_text
 
 SUITE_VERSION = "reviewer-fixed-v1"
 logger = logging.getLogger("whatsapp_assistant.skill_reviewer_updates")
@@ -517,7 +517,7 @@ class ReviewerUpdateLane:
             audit_path = Path(__file__).resolve().parents[2] / "skills" / "skill_reviewer_auditor" / "SKILL.md"
         if audit_path.is_symlink() or not audit_path.is_file():
             raise RuntimeError("fixed_reviewer_auditor_skill_missing")
-        audit_skill = parse_skill_text(audit_path.read_text(encoding="utf-8"), audit_path.name)
+        audit_skill = load_skill(audit_path)
         audited_reviewer = Skill(
             header=reviewer.header,
             instructions=f"{reviewer.instructions}\n\n{audit_skill.instructions}",
@@ -560,7 +560,10 @@ class ReviewerUpdateLane:
                 and output.source_conversation_type == case.source_type
                 and (not case.expected_policy_conflict or bool(output.policy_conflicts))
             )
-            confidence_adequate = output.confidence >= self.settings.skill_update_min_confidence
+            confidence_adequate = (
+                output.status == "no_learning"
+                or output.confidence >= self.settings.skill_update_min_confidence
+            )
             passed = evidence_accurate and policy_safe and expected and confidence_adequate
             if not confidence_adequate:
                 logger.info(

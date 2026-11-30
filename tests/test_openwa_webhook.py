@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -19,6 +20,9 @@ from app.db.models import (
     Message,
     MessageDeliveryEvent,
 )
+from app.integrations.openwa.contact_sync import phone_from_contacts
+from app.integrations.openwa.webhook_service import _upsert_contact
+from app.conversations.names import explicit_customer_name
 
 
 @pytest.fixture
@@ -69,6 +73,68 @@ def sample_message(body_text: str = "Looking for a two bedroom apartment") -> di
     }
 
 
+def test_private_sender_is_persisted_without_inventing_phone(
+    client: TestClient, db_session_factory: sessionmaker[Session]
+) -> None:
+    event = sample_message()
+    event["payload"] = {"message": {"id": "m1", "from": "123456789@lid", "body": "Hello", "type": "chat"}}
+    response = client.post("/webhooks/open-wa", headers={"X-Webhook-Secret": "test-webhook-secret"}, json=event)
+    assert response.status_code == 202
+    with db_session_factory() as session:
+        contact = session.scalar(select(Contact))
+        conversation = session.scalar(select(Conversation))
+        assert contact is not None and contact.phone_e164 is None
+        assert contact.provider_chat_id == "123456789@lid"
+        assert conversation is not None and conversation.provider_thread_id == "123456789@lid"
+
+
+def test_phone_mapping_requires_exact_unambiguous_lid() -> None:
+    contacts = [{"lid": "123456789@lid", "phoneNumber": "971500000000@c.us"}]
+    assert phone_from_contacts(contacts, "123456789@lid") == "+971500000000"
+    assert phone_from_contacts(contacts, "987654321@lid") is None
+    contacts.append({"lid": "123456789@lid", "phoneNumber": "971511111111"})
+    assert phone_from_contacts(contacts, "123456789@lid") is None
+
+
+def test_later_phone_keeps_existing_private_contact(db_session_factory: sessionmaker[Session]) -> None:
+    with db_session_factory.begin() as session:
+        first = _upsert_contact(session, "support", None, "123456789@lid")
+        original_id = first.id
+    with db_session_factory.begin() as session:
+        updated = _upsert_contact(session, "support", "+971500000000", "123456789@lid")
+        assert updated.id == original_id
+        assert updated.phone_e164 == "+971500000000"
+    with db_session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Contact)) == 1
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("I'm Nirav, need to invest in properties.", "Nirav"),
+    ("My name is Aisha Khan and I want to buy", "Aisha Khan"),
+    ("I'm looking to invest", None),
+    ("I'm in Dubai", None),
+    ("I'm interested in buying", None),
+    ("I'm a buyer", None),
+])
+def test_explicit_customer_name_only(text: str, expected: str | None) -> None:
+    assert explicit_customer_name(text) == expected
+
+
+def test_self_introduction_is_saved_and_does_not_overwrite_existing_name(
+    client: TestClient, db_session_factory: sessionmaker[Session]
+) -> None:
+    first = sample_message("I'm Nirav, need to invest in properties.")
+    headers = {"X-Webhook-Secret": "test-webhook-secret"}
+    assert client.post("/webhooks/open-wa", headers=headers, json=first).status_code == 202
+    second = sample_message("I'm looking to buy")
+    second["idempotencyKey"] = "second-delivery"
+    second["payload"] = {"message": {"id": "second-message", "from": "919876543210@c.us", "body": "I'm looking to buy", "type": "chat"}}
+    assert client.post("/webhooks/open-wa", headers=headers, json=second).status_code == 202
+    with db_session_factory() as session:
+        contact = session.scalar(select(Contact))
+        assert contact is not None and contact.display_name == "Nirav"
+
+
 def test_authenticated_message_is_committed_before_ack(
     client: TestClient, db_session_factory: sessionmaker[Session]
 ) -> None:
@@ -99,6 +165,35 @@ def test_authenticated_message_is_committed_before_ack(
         assert processing_event is not None
         assert processing_event.event_type == "conversation.process_message"
         assert processing_event.status == "pending"
+
+
+def test_closed_conversation_ignores_ack_but_processes_new_question(
+    client: TestClient, db_session_factory: sessionmaker[Session]
+) -> None:
+    headers = {"X-Webhook-Secret": "test-webhook-secret"}
+    assert client.post("/webhooks/open-wa", headers=headers, json=sample_message()).status_code == 202
+    with db_session_factory.begin() as session:
+        conversation = session.scalar(select(Conversation))
+        assert conversation is not None
+        conversation.state = "closed"
+        conversation.closed_at = datetime.now(UTC)
+        session.add(Message(conversation_id=conversation.id, provider_account_id="support",
+                            direction="outbound", sender_type="system", message_type="text",
+                            body_text="Thanks, I’ve recorded your details.", delivery_status="accepted"))
+    ack = sample_message("Okay thanks")
+    ack["idempotencyKey"] = "ack-1"
+    ack["payload"] = {"message": {"id": "ack-1", "from": "919876543210@c.us", "body": "Okay thanks", "type": "chat"}}
+    assert client.post("/webhooks/open-wa", headers=headers, json=ack).status_code == 202
+    with db_session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Conversation)) == 1
+        assert session.scalar(select(func.count()).select_from(IntegrationEvent).where(IntegrationEvent.integration == "app")) == 1
+    question = sample_message("Can I change my budget?")
+    question["idempotencyKey"] = "question-1"
+    question["payload"] = {"message": {"id": "question-1", "from": "919876543210@c.us", "body": "Can I change my budget?", "type": "chat"}}
+    assert client.post("/webhooks/open-wa", headers=headers, json=question).status_code == 202
+    with db_session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Conversation)) == 2
+        assert session.scalar(select(func.count()).select_from(IntegrationEvent).where(IntegrationEvent.integration == "app")) == 2
 
 
 def test_duplicate_webhook_is_acknowledged_without_duplicate_message(

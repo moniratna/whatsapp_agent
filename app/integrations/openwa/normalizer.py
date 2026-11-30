@@ -7,6 +7,7 @@ from app.integrations.openwa.schemas import NormalizedInboundMessage, OpenWaEnve
 
 _PHONE_ID = re.compile(r"^(?P<number>\+?[0-9]{5,15})@(?:c\.us|s\.whatsapp\.net)$")
 _PHONE_NUMBER = re.compile(r"^\+?[0-9]{5,15}$")
+_LID = re.compile(r"^[0-9]{5,30}@lid$")
 
 
 def sender_address_kind(sender: str | None) -> str:
@@ -111,9 +112,11 @@ def normalize_inbound(envelope: OpenWaEnvelope) -> NormalizedInboundMessage:
         if sender_phone_match is None:
             raise UnsupportedOpenWaEvent("unmapped_private_sender")
         phone = sender_phone_match.group(0)
+    elif _LID.fullmatch(message.sender):
+        phone = None
     else:
         raise UnsupportedOpenWaEvent("non_direct_chat")
-    if not phone.startswith("+"):
+    if phone is not None and not phone.startswith("+"):
         phone = f"+{phone}"
     timestamp_ms = int(message.timestamp * 1000) if message.timestamp is not None else None
     if timestamp_ms is None and envelope.timestamp is not None:

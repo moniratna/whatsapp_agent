@@ -237,8 +237,9 @@ class BedrockLlm:
                 "when values conflict; use [] only when there are no supported facts. For requirements, "
                 "use only property_type, locations, budget_min, budget_max, currency, "
                 "bedrooms_min, bedrooms_max, size_min, size_max, size_unit, timing_text, purpose, "
-                "preferences, or notes. Infer currency from a clear property location rather than "
-                "asking the customer for it. Return concise canonical values for categorical fields: "
+                "preferences, or notes. An explicit currency overrides location-based inference. "
+                "A bare dollar sign is ambiguous: do not infer AED or USD from it; ask which dollar currency. "
+                "Respect corrections such as 'not AED, USD'. Return concise canonical values for categorical fields: "
                 "property_type should be a short type such as 'apartment', not a sentence or preference; "
                 "put alternatives and descriptive detail in preferences or notes.",
             ],
@@ -254,8 +255,9 @@ class BedrockLlm:
             "requirements; do not hand over merely because details are incomplete. Ask one useful "
             "follow-up at a time. Use saved requirement fields and the transcript to avoid asking "
             "for budget, location, property type, bedroom configuration, timing, or preferences "
-            "that the customer already gave. Infer budget currency from a clear property location "
-            "and never ask for currency as a separate question. If the country is unclear, clarify "
+            "that the customer already gave. Use an explicitly stated currency over any location inference. "
+            "For a bare dollar sign, ask whether USD or another dollar currency was intended. "
+            "Otherwise infer budget currency from a clear property location. If the country is unclear, clarify "
             "the property location instead. "
             "A customer stating a budget such as '1M AED', 'AED 1 million', or '1,000,000 AED' "
             "is giving a routine buyer requirement, not asking for financial advice. Record the "
